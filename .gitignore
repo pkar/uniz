@@ -1,2 +1,5 @@
 /bin/
 /.slots/
+
+# Agent instructions stay local
+AGENTS.md
