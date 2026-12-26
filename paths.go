@@ -18,10 +18,11 @@ func BaseName(path, suffix string) string { return pathutil.BaseName(path, suffi
 // yield "/". Dot components are preserved; '/' is the only separator.
 func DirName(path string) string { return pathutil.DirName(path) }
 
-// MakeDirectoryOptions controls creation of missing parent directories.
+// MakeDirectoryOptions controls parent creation, explicit mode and reporting.
 type MakeDirectoryOptions = mkdir.Options
 
-// MakeDirectory creates path with mode 0777 filtered by the process umask.
+// MakeDirectory creates path with the specified Mode, defaulting to 0777
+// filtered by the process umask.
 // With Parents, missing ancestors are created and existing directories accepted
 // without changing permissions. Filesystem errors remain inspectable with
 // errors.Is/As. Cancellation cannot interrupt an in-flight operation, and no

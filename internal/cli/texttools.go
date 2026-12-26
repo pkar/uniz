@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/pkar/uniz/internal/digest"
 	"github.com/pkar/uniz/internal/format"
+	"github.com/pkar/uniz/internal/runenv"
 	"github.com/pkar/uniz/internal/testexpr"
 	"github.com/pkar/uniz/internal/text"
 )
@@ -62,18 +64,20 @@ const revHelp = `Usage: uniz rev [--] [files...]
 Reverse the characters of every line. A missing final newline is preserved.
 `
 
-const cutHelp = `Usage: uniz cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [--] [files...]
+const cutHelp = `Usage: uniz cut -b LIST | -c LIST | -f LIST [-d DELIM] [-sz] [--complement] [--] [files...]
   -b LIST  select bytes
   -c LIST  select characters (UTF-8)
   -f LIST  select fields separated by DELIM (default tab)
   -d DELIM single-character field delimiter
   -s       with -f, skip lines that contain no delimiter
+  -z       separate records with NUL instead of newline
+  --complement  select all positions outside LIST
 LIST is comma-separated: N, N-M, N-, or -M (1-based). Output keeps input
-order. A missing final newline is preserved. --complement is not supported.
+order. A missing final record terminator is preserved.
 `
 
 func runCut(ctx context.Context, s stdio, args []string) error {
-	o, err := parseOptions("cut", args, "sn", "bcfd")
+	o, err := parseOptionsWithLong("cut", args, "snz", "bcfd", map[string]bool{"complement": false})
 	if err != nil {
 		return err
 	}
@@ -98,6 +102,7 @@ func runCut(ctx context.Context, s stdio, args []string) error {
 		return usageErr("cut: %v", err)
 	}
 	opts.Delimiter, opts.OnlyDelimited = o.values['d'], o.set['s']
+	opts.Complement, opts.ZeroTerminated = o.hasLong("complement"), o.set['z']
 	if o.set['d'] && len([]rune(opts.Delimiter)) != 1 {
 		return usageErr("cut: the delimiter must be a single character")
 	}
@@ -184,7 +189,7 @@ func runPaste(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	var srcs []io.Reader
-	var files []*os.File
+	var files []fs.File
 	defer func() {
 		for _, f := range files {
 			f.Close()
@@ -195,7 +200,7 @@ func runPaste(ctx context.Context, s stdio, args []string) error {
 			srcs = append(srcs, s.in)
 			continue
 		}
-		f, err := os.Open(path)
+		f, err := runenv.Open(ctx, path)
 		if err != nil {
 			return fmt.Errorf("paste: %w", err)
 		}
@@ -259,14 +264,6 @@ Every character, including tab, counts as one column.
 `
 
 func runFold(ctx context.Context, s stdio, args []string) error {
-	for i, a := range args { // fold -NUM is shorthand for -w NUM.
-		if a == "--" {
-			break
-		}
-		if len(a) > 1 && a[0] == '-' && strings.Trim(a[1:], "0123456789") == "" {
-			args[i] = "-w" + a[1:]
-		}
-	}
 	o, err := parseOptions("fold", args, "bs", "w")
 	if err != nil {
 		return err
@@ -283,27 +280,45 @@ func runFold(ctx context.Context, s stdio, args []string) error {
 	})
 }
 
-const sumHelp = `Usage: uniz NAME [-c] [--] [files...]
-  -c  read "<hex>  <name>" lines from the files and verify each named file
+const sumHelp = `Usage: uniz NAME [-c] [-z] [--tag] [--quiet|--status] [--] [files...]
+  -c, --check  verify GNU or BSD-tagged checksum lines
+  --quiet      with -c, omit successful checks
+  --status     with -c, suppress all output and return only the exit status
+  --tag        print BSD-style "ALGORITHM (name) = digest" lines
+  -z, --zero   use NUL terminators and disable filename escaping
 Print "<hex>  <name>" for each input ('-' or no files reads stdin).
 With -c, prints "name: OK" or "name: FAILED" and fails if any check fails.
-Names are printed verbatim, without GNU's backslash escaping.
+Backslashes, newlines and carriage returns in filenames are escaped.
 `
 
 func digestCommand(command string, alg digest.Algorithm) func(context.Context, stdio, []string) error {
 	return func(ctx context.Context, s stdio, args []string) error {
-		o, err := parseOptions(command, args, "c", "")
+		o, err := parseOptionsWithLong(command, args, "cz", "", map[string]bool{
+			"check": false, "tag": false, "quiet": false, "status": false, "zero": false,
+		})
 		if err != nil {
 			return err
 		}
+		check, zero := o.set['c'] || o.hasLong("check"), o.set['z'] || o.hasLong("zero")
+		tagged, quiet, silent := o.hasLong("tag"), o.hasLong("quiet"), o.hasLong("status")
+		if !check && (quiet || silent) {
+			return usageErr("%s: --quiet and --status require -c", command)
+		}
+		if check && (tagged || zero) {
+			return usageErr("%s: --tag and -z cannot be used with -c", command)
+		}
 		out := &outputWriter{w: s.out}
-		if !o.set['c'] {
+		if !check {
+			term := "\n"
+			if zero {
+				term = "\x00"
+			}
 			return eachInput(ctx, command, inputPaths(o.operands), s.in, out, func(path string, r io.Reader) error {
 				sum, err := digest.Sum(ctx, alg, r)
 				if err != nil {
 					return err
 				}
-				_, err = fmt.Fprintf(out, "%s  %s\n", sum, path)
+				_, err = io.WriteString(out, digest.FormatLine(alg, sum, path, tagged, zero)+term)
 				return err
 			})
 		}
@@ -323,21 +338,30 @@ func digestCommand(command string, alg digest.Algorithm) func(context.Context, s
 				}
 				valid++
 				status := "OK"
-				f, err := os.Open(name)
-				if err == nil {
-					var got string
-					got, err = digest.Sum(ctx, alg, f)
-					f.Close()
-					if err == nil && got != want {
-						status = "FAILED"
-						failed++
+				var got string
+				var err error
+				if name == "-" {
+					got, err = digest.Sum(ctx, alg, s.in)
+				} else {
+					var f fs.File
+					f, err = runenv.Open(ctx, name)
+					if err == nil {
+						got, err = digest.Sum(ctx, alg, f)
+						err = errors.Join(err, f.Close())
 					}
 				}
 				if err != nil {
 					status = "FAILED open or read"
 					unreadable++
+				} else if got != want {
+					status = "FAILED"
+					failed++
 				}
-				if _, err := fmt.Fprintf(out, "%s: %s\n", name, status); err != nil {
+				if silent || quiet && status == "OK" {
+					continue
+				}
+				prefix, encoded := digest.EscapedName(name)
+				if _, err := fmt.Fprintf(out, "%s%s: %s\n", prefix, encoded, status); err != nil {
 					return err
 				}
 			}
@@ -349,6 +373,9 @@ func digestCommand(command string, alg digest.Algorithm) func(context.Context, s
 			}
 			return nil
 		})
+		if silent && (err != nil || failed > 0 || unreadable > 0) && ctx.Err() == nil {
+			return &ExitError{Code: 1}
+		}
 		var errs []error
 		if err != nil {
 			errs = append(errs, err)
@@ -419,7 +446,8 @@ func runBase64(ctx context.Context, s stdio, args []string) error {
 
 const printfHelp = `Usage: uniz printf FORMAT [arguments...]
 Format arguments like C printf. Conversions: %d %i %u %o %x %X %f %F %e %E
-%g %G %c %s %b %%, with flags (-+ #0), width, and precision (including *).
+%g %G %c %s %b %q %%, with flags (-+ #0), width, and precision (including *).
+Use %q to quote one shell word and %2$s to select the second argument.
 FORMAT escapes: \\ \" \a \b \f \n \r \t \v \NNN \xHH \c. %b expands echo -e
 escapes in its argument. FORMAT is reused while arguments remain. Numeric
 arguments may be decimal, 0x hex, 0 octal, or 'c (a character's code).
@@ -455,7 +483,7 @@ Logic:    ! EXPR, EXPR -a EXPR, EXPR -o EXPR, ( EXPR )
 `
 
 func runTest(bracket bool) func(context.Context, stdio, []string) error {
-	return func(_ context.Context, _ stdio, args []string) error {
+	return func(ctx context.Context, _ stdio, args []string) error {
 		name := "test"
 		if bracket {
 			name = "["
@@ -464,7 +492,7 @@ func runTest(bracket bool) func(context.Context, stdio, []string) error {
 			}
 			args = args[:len(args)-1]
 		}
-		ok, err := testexpr.Evaluate(args)
+		ok, err := testexpr.EvaluateIn(runenv.Get(ctx).Dir, args)
 		if err != nil {
 			return usageErr("%s: %v", name, err)
 		}
@@ -486,7 +514,7 @@ FORMAT uses strftime conversions (see the library's Strftime documentation),
 default "%a %b %e %H:%M:%S %Z %Y". Setting the clock is not supported.
 `
 
-func runDate(_ context.Context, s stdio, args []string) error {
+func runDate(ctx context.Context, s stdio, args []string) error {
 	o, err := parseOptions("date", args, "uIR", "dr")
 	if err != nil {
 		return err
@@ -521,7 +549,7 @@ func runDate(_ context.Context, s stdio, args []string) error {
 		}
 	}
 	if v, ok := o.values['r']; ok {
-		info, err := os.Stat(v)
+		info, err := os.Stat(runenv.Path(ctx, v))
 		if err != nil {
 			return fmt.Errorf("date: %w", err)
 		}

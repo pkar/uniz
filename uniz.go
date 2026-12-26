@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strings"
+	"io/fs"
+	"os"
+	"slices"
+	"time"
 
 	"github.com/pkar/uniz/internal/cli"
 	"github.com/pkar/uniz/internal/ls"
@@ -15,10 +18,18 @@ import (
 // Config supplies the streams used by a Runner. Nil input is empty; nil output
 // streams discard output. No process-global streams are used implicitly.
 type Config struct {
-	Stdin   io.Reader
-	Stdout  io.Writer
-	Stderr  io.Writer
-	Version string // Defaults to "dev".
+	Stdin          io.Reader
+	Stdout         io.Writer
+	Stderr         io.Writer
+	Version        string        // Defaults to "dev".
+	Dir            string        // Host working directory, without process-wide chdir.
+	Root           *os.Root      // Borrowed read-only root. Mutually exclusive with Dir and FS.
+	FS             fs.FS         // Borrowed input filesystem, e.g. fstest.MapFS.
+	Env            []string      // NAME=value entries. Nil inherits the environment.
+	AllowCommands  []string      // Nil permits all commands. Empty permits none.
+	Timeout        time.Duration // Positive values bound each Run or entire pipeline.
+	MaxOutputBytes int64         // Positive values cap stdout and stderr combined.
+	Pipefail       bool          // Return the rightmost pipeline failure instead of the final stage's status.
 }
 
 // Runner dispatches Unix commands. Its configuration is fixed at construction.
@@ -27,29 +38,19 @@ type Config struct {
 type Runner struct{ config Config }
 
 // New constructs a runner. Run returns uniz's own diagnostics as errors and
-// never writes them to Stderr. Stderr receives only the standard error of
-// external programs started by env, xargs, timeout, nice, nohup, and time,
-// and the timings that time reports.
-func New(config Config) *Runner { return &Runner{config: config} }
+// never writes them to Stderr. Stderr receives child process diagnostics,
+// xargs traces and time reports.
+func New(config Config) *Runner {
+	config.Env = slices.Clone(config.Env)
+	config.AllowCommands = slices.Clone(config.AllowCommands)
+	return &Runner{config: config}
+}
 
 // Run executes arguments such as []string{"ls", "-al", "."}. Do not include the
 // executable name. It never calls os.Exit or prints returned errors. Cancellation
 // is cooperative: it cannot interrupt an in-flight filesystem call or stream write.
 func (r *Runner) Run(ctx context.Context, args []string) error {
-	config := r.config
-	if config.Stdout == nil {
-		config.Stdout = io.Discard
-	}
-	if config.Stderr == nil {
-		config.Stderr = io.Discard
-	}
-	if config.Version == "" {
-		config.Version = "dev"
-	}
-	if config.Stdin == nil {
-		config.Stdin = strings.NewReader("")
-	}
-	return cli.Run(ctx, args, config.Stdin, config.Stdout, config.Stderr, config.Version)
+	return r.Pipeline(ctx, args)
 }
 
 // UsageError indicates an unknown command or invalid command arguments.
@@ -78,16 +79,19 @@ func ExitCode(err error) int {
 	return 1
 }
 
-// ListOptions controls entry selection and ordering. Long affects only rendered
-// command output; typed List always returns the available metadata.
+// ListOptions controls entry selection and ordering. Long, Human and SI affect
+// only rendered command output. List always returns the available metadata.
 type ListOptions = ls.Options
 
 // Entry contains a name, path, lstat-style Info, and symlink LinkTarget.
 type Entry = ls.Entry
 
 // List returns structured entries without rendering output. Empty path means
-// the current directory. Symlinks are not followed. Partial results may accompany
-// an error. Cancellation is checked between filesystem operations.
+// the current directory. Recursive returns the sorted entries of each directory
+// followed by its subdirectories' listings in depth-first order. Use Entry.Path
+// to distinguish names in different directories. Symlinks are not followed.
+// Partial results may accompany an error. Cancellation is checked between
+// filesystem operations.
 func List(ctx context.Context, path string, opts ListOptions) ([]Entry, error) {
 	return ls.ListContext(ctx, path, opts)
 }

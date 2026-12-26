@@ -51,7 +51,8 @@ func RemoveDirectory(ctx context.Context, path string, opts RemoveDirectoryOptio
 	return fileops.RemoveDirectory(ctx, path, opts)
 }
 
-// CopyOptions controls Copy.
+// CopyOptions controls Copy. NoClobber skips existing files. Update
+// overwrites regular files only when the source is newer.
 type CopyOptions = fileops.CopyOptions
 
 // Copy copies src to exactly dst. Without Recursive, directories return

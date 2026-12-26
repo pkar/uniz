@@ -13,12 +13,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pkar/uniz/internal/pathutil"
+	"github.com/pkar/uniz/internal/runenv"
 )
 
 // Entry is a file visited by Find.
 type Entry struct {
 	Path  string
-	Info  fs.FileInfo // lstat information; symlinks are not followed
+	Info  fs.FileInfo // lstat by default, target metadata with -L
 	Depth int         // 0 for a starting path
 }
 
@@ -26,18 +29,22 @@ type node func(*visit) (bool, error)
 
 type visit struct {
 	Entry
-	prune bool
-	quit  bool
-	emit  func(path string, terminator byte) error
+	prune  bool
+	quit   bool
+	ctx    context.Context
+	root   string
+	output func(Entry, string, byte) error
 }
 
 // Expression is a compiled find expression.
 type Expression struct {
 	root               node
 	minDepth, maxDepth int
+	follow             bool
 }
 
 type parser struct {
+	ctx       context.Context
 	args      []string
 	i         int
 	hasAction bool
@@ -48,12 +55,18 @@ type parser struct {
 // ParseExpression compiles find(1) expression arguments, for example
 // []string{"-name", "*.go", "-type", "f"}. Supported: ( ) ! -not -a -and -o
 // -or, -name -iname -path -ipath -type -size -mtime -mmin -newer -empty
-// -true -false, -print -print0 -prune -quit, and -maxdepth -mindepth.
+// -true -false, -print -print0 -prune -quit -printf, -maxdepth -mindepth,
+// -regex -iregex -perm -user -group and -L (follow links).
 // Without an action, matching entries are printed. now is the reference for
 // -mtime and -mmin.
 func ParseExpression(args []string, now time.Time) (*Expression, error) {
+	return ParseExpressionContext(context.Background(), args, now)
+}
+
+// ParseExpressionContext resolves -newer relative to the runner's directory.
+func ParseExpressionContext(ctx context.Context, args []string, now time.Time) (*Expression, error) {
 	e := &Expression{maxDepth: -1}
-	p := &parser{args: args, now: now, expr: e}
+	p := &parser{ctx: ctx, args: args, now: now, expr: e}
 	if len(args) == 0 {
 		e.root = func(*visit) (bool, error) { return true, nil }
 	} else {
@@ -71,7 +84,7 @@ func ParseExpression(args []string, now time.Time) (*Expression, error) {
 		e.root = func(v *visit) (bool, error) {
 			ok, err := inner(v)
 			if ok && err == nil && !v.quit { // -quit exits before the implicit -print
-				err = v.emit(v.Path, '\n')
+				err = v.output(v.Entry, v.Path+"\n", '\n')
 			}
 			return ok, err
 		}
@@ -191,13 +204,16 @@ func (p *parser) primary() (node, error) {
 		return constant(true), nil
 	case "-false":
 		return constant(false), nil
+	case "-L", "-P":
+		p.expr.follow = tok == "-L"
+		return constant(true), nil
 	case "-print", "-print0":
 		p.hasAction = true
 		term := byte('\n')
 		if tok == "-print0" {
 			term = 0
 		}
-		return func(v *visit) (bool, error) { return true, v.emit(v.Path, term) }, nil
+		return func(v *visit) (bool, error) { return true, v.output(v.Entry, v.Path+string(term), term) }, nil
 	case "-prune":
 		return func(v *visit) (bool, error) { v.prune = true; return true, nil }, nil
 	case "-quit":
@@ -208,7 +224,11 @@ func (p *parser) primary() (node, error) {
 			case v.Info.Mode().IsRegular():
 				return v.Info.Size() == 0, nil
 			case v.Info.IsDir():
-				f, err := os.Open(v.Path)
+				if runenv.Get(v.ctx).FS != nil {
+					entries, err := runenv.ReadDir(v.ctx, v.Path)
+					return len(entries) == 0, err
+				}
+				f, err := os.Open(runenv.Path(v.ctx, v.Path))
 				if err != nil {
 					return false, err
 				}
@@ -242,6 +262,23 @@ func (p *parser) primary() (node, error) {
 		return nil, err
 	}
 	switch tok {
+	case "-regex", "-iregex":
+		prefix := "(?s)"
+		if tok == "-iregex" {
+			prefix = "(?si)"
+		}
+		re, err := regexp.Compile(prefix + "^(?:" + arg + ")$")
+		if err != nil {
+			return nil, err
+		}
+		return func(v *visit) (bool, error) { return re.MatchString(v.Path), nil }, nil
+	case "-perm":
+		return permissionTest(arg)
+	case "-user", "-group":
+		return ownerTest(tok, arg)
+	case "-printf":
+		p.hasAction = true
+		return printfAction(arg)
 	case "-name", "-iname", "-path", "-ipath":
 		re, err := glob(arg, strings.HasPrefix(tok, "-i"))
 		if err != nil {
@@ -311,7 +348,7 @@ func (p *parser) primary() (node, error) {
 			return cmp(int64(math.Floor(float64(age) / float64(unit)))), nil
 		}, nil
 	case "-newer":
-		info, err := os.Stat(arg)
+		info, err := runenv.Stat(p.ctx, arg)
 		if err != nil {
 			return nil, err
 		}
@@ -361,35 +398,71 @@ func glob(pattern string, fold bool) (*regexp.Regexp, error) {
 			b.WriteString("[" + strings.ReplaceAll(body, `\`, `\\`) + "]")
 			i = j
 		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
+			b.WriteString(regexp.QuoteMeta(pattern[i : i+1]))
 		}
 	}
 	b.WriteString("$")
 	return regexp.Compile(b.String())
 }
 
-// Walk visits each root and, below directories, their entries in name order
-// without following symlinks. emit receives the paths selected by -print
-// (terminator '\n') and -print0 (terminator 0). Errors for individual paths
-// are collected and walking continues; errors from emit and cancellation stop
-// it.
+// Walk emits each selected path and its terminator. A -printf action
+// selects an entry like -print. Use Write to obtain formatted text.
 func (e *Expression) Walk(ctx context.Context, roots []string, emit func(path string, terminator byte) error) error {
+	return e.walk(ctx, roots, func(entry Entry, _ string, term byte) error { return emit(entry.Path, term) })
+}
+
+// WalkEntries emits structured metadata for every selected entry.
+func (e *Expression) WalkEntries(ctx context.Context, roots []string, emit func(Entry) error) error {
+	return e.walk(ctx, roots, func(entry Entry, _ string, _ byte) error { return emit(entry) })
+}
+
+// Write performs all print actions, including -printf, in walk order.
+func (e *Expression) Write(ctx context.Context, roots []string, w io.Writer) error {
+	return e.walk(ctx, roots, func(_ Entry, record string, _ byte) error { _, err := io.WriteString(w, record); return err })
+}
+
+func (e *Expression) walk(ctx context.Context, roots []string, emit func(Entry, string, byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var errs []error
 	stop := errors.New("stop")
 	var emitErr error
-	output := func(path string, terminator byte) error {
-		if err := emit(path, terminator); err != nil {
-			emitErr = err
-			return err
-		}
-		return nil
+	output := func(entry Entry, record string, terminator byte) error {
+		emitErr = emit(entry, record, terminator)
+		return emitErr
 	}
-	var walk func(path string, info fs.FileInfo, depth int) error
-	walk = func(path string, info fs.FileInfo, depth int) error {
+	var root string
+	var ancestors []fs.FileInfo
+	var walk func(path string, depth int) error
+	walk = func(path string, depth int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		v := &visit{Entry: Entry{Path: path, Info: info, Depth: depth}, emit: output}
+		info, err := runenv.Lstat(ctx, path)
+		if err == nil && e.follow && info.Mode()&fs.ModeSymlink != 0 {
+			target, serr := runenv.Stat(ctx, path)
+			if serr == nil {
+				info = target
+			} else if !errors.Is(serr, fs.ErrNotExist) {
+				err = serr
+			}
+		}
+		if err != nil {
+			errs = append(errs, err)
+			return nil
+		}
+		if info.IsDir() && e.follow {
+			for _, ancestor := range ancestors {
+				if os.SameFile(ancestor, info) {
+					errs = append(errs, fmt.Errorf("%s: directory cycle", path))
+					return nil
+				}
+			}
+			ancestors = append(ancestors, info)
+			defer func() { ancestors = ancestors[:len(ancestors)-1] }()
+		}
+		v := &visit{Entry: Entry{Path: path, Info: info, Depth: depth}, ctx: ctx, root: root, output: output}
 		if depth >= e.minDepth {
 			if _, err := e.root(v); err != nil {
 				if emitErr != nil {
@@ -404,33 +477,19 @@ func (e *Expression) Walk(ctx context.Context, roots []string, emit func(path st
 		if !info.IsDir() || v.prune || e.maxDepth >= 0 && depth >= e.maxDepth {
 			return nil
 		}
-		entries, err := os.ReadDir(path)
+		entries, err := runenv.ReadDir(ctx, path)
 		if err != nil {
 			errs = append(errs, err)
 		}
 		for _, d := range entries {
-			child := path + string(filepath.Separator) + d.Name()
-			if strings.HasSuffix(path, "/") || strings.HasSuffix(path, string(filepath.Separator)) {
-				child = path + d.Name()
-			}
-			info, err := d.Info()
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			if err := walk(child, info, depth+1); err != nil {
+			if err := walk(pathutil.Child(path, d.Name()), depth+1); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	for _, root := range roots {
-		info, err := os.Lstat(root)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if err := walk(root, info, 0); err != nil {
+	for _, root = range roots {
+		if err := walk(root, 0); err != nil {
 			if err == stop {
 				break
 			}

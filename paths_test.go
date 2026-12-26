@@ -102,13 +102,18 @@ func TestPathCommands(t *testing.T) {
 		{[]string{"basename", ""}, "\n", 0},
 		{[]string{"basename"}, "", 2},
 		{[]string{"basename", "a", "b", "c"}, "", 2},
-		{[]string{"basename", "-a", "x"}, "", 2},
+		{[]string{"basename", "-a", "dir/x", "a/y"}, "x\ny\n", 0},
+		{[]string{"basename", "-zs.txt", "a/b.txt", "c\nd.txt", ".txt"}, "b\x00c\nd\x00.txt\x00", 0},
+		{[]string{"basename", "-z", "a.txt", ".txt"}, "a\x00", 0},
+		{[]string{"basename", "-s"}, "", 2},
+		{[]string{"basename", "-s\xff", "file\xff"}, "file\n", 0},
 		{[]string{"dirname", "a/b", "name", "/"}, "a\n.\n/\n", 0},
 		{[]string{"dirname", "--", "-a/b"}, "-a\n", 0},
 		{[]string{"dirname"}, "", 2},
-		{[]string{"dirname", "-z", "x"}, "", 2},
+		{[]string{"dirname", "-z", "x", "a\nb/c"}, ".\x00a\nb\x00", 0},
+		{[]string{"dirname", "-a", "x"}, "", 2},
 		{[]string{"mkdir"}, "", 2},
-		{[]string{"mkdir", "-m", "700", "x"}, "", 2},
+		{[]string{"mkdir", "-m", "800", "x"}, "", 2},
 	} {
 		var out, stderr bytes.Buffer
 		err := uniz.New(uniz.Config{Stdout: &out, Stderr: &stderr}).Run(context.Background(), tc.args)

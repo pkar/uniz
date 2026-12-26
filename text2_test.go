@@ -239,3 +239,25 @@ func TestTextAPIs(t *testing.T) {
 		t.Fatalf("%q %v", dec.String(), err)
 	}
 }
+
+func TestCommShufNUL(t *testing.T) {
+	t.Chdir(t.TempDir())
+	write(t, "a", "\x00a\nb\x00x")
+	write(t, "b", "\x00a\nb\x00z\x00")
+	runCases(t, []commandCase{
+		{"comm nul", []string{"comm", "-12z", "a", "b"}, "", "\x00a\nb\x00", 0},
+		{"comm all", []string{"comm", "--zero-terminated", "a", "b"}, "", "\t\t\x00\t\ta\nb\x00x\x00\tz\x00", 0},
+		{"shuf nul", []string{"shuf", "-z"}, "a\nb", "a\nb\x00", 0},
+		{"shuf repeat", []string{"shuf", "-zrn2"}, "\x00", "\x00\x00", 0},
+		{"shuf args", []string{"shuf", "-ez", "a\nb"}, "", "a\nb\x00", 0},
+		{"shuf maximum", []string{"shuf", "--zero-terminated", "-i", "9223372036854775807-9223372036854775807"}, "", "9223372036854775807\x00", 0},
+	})
+	var out bytes.Buffer
+	if err := uniz.Comm(t.Context(), &out, strings.NewReader("a\nb"), strings.NewReader("a\nb"), uniz.CommOptions{ZeroTerminated: true, Delimiter: "|"}); err != nil || out.String() != "||a\nb\x00" {
+		t.Fatal(out.String(), err)
+	}
+	out.Reset()
+	if err := uniz.Shuffle(t.Context(), &out, []string{"a\nb"}, uniz.ShuffleOptions{Count: -1, ZeroTerminated: true}); err != nil || out.String() != "a\nb\x00" {
+		t.Fatal(out.String(), err)
+	}
+}

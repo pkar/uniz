@@ -41,8 +41,11 @@ func trimSlash(p string) string {
 
 // TouchOptions controls Touch.
 type TouchOptions struct {
-	NoCreate bool      // Do not create missing files.
-	Time     time.Time // Access and modification time; zero means now.
+	NoCreate   bool      // Do not create missing files.
+	Time       time.Time // Access and modification time; zero means now.
+	AccessTime time.Time // Override just the access timestamp.
+	AccessOnly bool      // Leave modification time unchanged unless ModifyOnly is also set.
+	ModifyOnly bool      // Leave access time unchanged unless AccessOnly is also set.
 }
 
 // Touch sets access and modification times, creating an empty file if needed.
@@ -55,7 +58,17 @@ func Touch(ctx context.Context, path string, opts TouchOptions) error {
 	if t.IsZero() {
 		t = time.Now()
 	}
-	err := os.Chtimes(path, t, t)
+	at, mt := opts.AccessTime, t
+	if at.IsZero() {
+		at = t
+	}
+	if opts.AccessOnly && !opts.ModifyOnly {
+		mt = time.Time{}
+	}
+	if opts.ModifyOnly && !opts.AccessOnly {
+		at = time.Time{}
+	}
+	err := os.Chtimes(path, at, mt)
 	if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -69,7 +82,7 @@ func Touch(ctx context.Context, path string, opts TouchOptions) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Chtimes(path, t, t)
+	return os.Chtimes(path, at, mt)
 }
 
 // RemoveOptions controls Remove.
@@ -149,6 +162,8 @@ func RemoveDirectory(ctx context.Context, path string, opts RemoveDirectoryOptio
 type CopyOptions struct {
 	Recursive bool // Copy directories; symlinks inside (and src itself) are copied as links.
 	Preserve  bool // Preserve permission bits and modification times.
+	NoClobber bool // Skip existing destination files, including symlinks.
+	Update    bool // Skip regular files whose destination is at least as new.
 }
 
 // Copy copies src to exactly dst; it does not copy into an existing directory
@@ -169,21 +184,17 @@ func Copy(ctx context.Context, src, dst string, opts CopyOptions) error {
 	if err != nil {
 		return err
 	}
-	dstStat := os.Stat
-	if info.Mode()&fs.ModeSymlink != 0 {
-		dstStat = os.Lstat
-	}
-	if dinfo, err := dstStat(dst); err == nil && os.SameFile(info, dinfo) {
-		return fmt.Errorf("copy %s to %s: %w", src, dst, ErrSameFile)
-	}
 	if info.IsDir() {
 		if !opts.Recursive {
 			return pathErr("copy", src, ErrIsDirectory)
 		}
-		if inside(src, dst) {
+		if dest, err := os.Stat(dst); err == nil && os.SameFile(info, dest) {
+			return fmt.Errorf("copy %s to %s: %w", src, dst, ErrSameFile)
+		}
+		if inside(info, dst) {
 			return fmt.Errorf("copy %s to %s: %w", src, dst, ErrIntoItself)
 		}
-		return copyTree(ctx, src, dst, info, opts)
+		return copyTree(ctx, src, trimSlash(dst), info, opts)
 	}
 	return copyEntry(ctx, src, dst, info, opts)
 }
@@ -191,11 +202,18 @@ func Copy(ctx context.Context, src, dst string, opts CopyOptions) error {
 func copyEntry(ctx context.Context, src, dst string, info fs.FileInfo, opts CopyOptions) error {
 	switch {
 	case info.Mode()&fs.ModeSymlink != 0:
+		if dest, err := os.Lstat(dst); err == nil && os.SameFile(info, dest) {
+			return fmt.Errorf("copy %s to %s: %w", src, dst, ErrSameFile)
+		}
 		target, err := os.Readlink(src)
 		if err != nil {
 			return err
 		}
-		return os.Symlink(target, dst)
+		err = os.Symlink(target, dst)
+		if opts.NoClobber && errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+		return err
 	case info.Mode().IsRegular():
 		return copyFile(ctx, src, dst, info, opts)
 	}
@@ -203,12 +221,49 @@ func copyEntry(ctx context.Context, src, dst string, info fs.FileInfo, opts Copy
 }
 
 func copyFile(ctx context.Context, src, dst string, info fs.FileInfo, opts CopyOptions) (err error) {
+	// Check every destination, including recursive entries, before opening
+	// it. Don't follow links or open special files in a destination tree.
+	stat := os.Stat
+	if opts.Recursive || opts.NoClobber {
+		stat = os.Lstat
+	}
+	prior, err := stat(dst)
+	if err == nil {
+		switch {
+		case os.SameFile(info, prior):
+			return fmt.Errorf("copy %s to %s: %w", src, dst, ErrSameFile)
+		case prior.IsDir():
+			return pathErr("copy", dst, ErrIsDirectory)
+		case opts.NoClobber:
+			return nil
+		case !prior.Mode().IsRegular():
+			return pathErr("copy", dst, ErrUnsupportedType)
+		case opts.Update && !info.ModTime().After(prior.ModTime()):
+			return nil
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	info, err = in.Stat()
+	if err != nil {
+		return err
+	}
+	flags := os.O_WRONLY
+	if prior == nil {
+		flags |= os.O_CREATE
+		if opts.NoClobber || opts.Recursive || opts.Update {
+			flags |= os.O_EXCL
+		}
+	}
+	out, err := os.OpenFile(dst, flags, info.Mode().Perm())
+	if opts.NoClobber && errors.Is(err, fs.ErrExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -217,6 +272,30 @@ func copyFile(ctx context.Context, src, dst string, info fs.FileInfo, opts CopyO
 			err = cerr
 		}
 	}()
+	// Check the opened file before truncating, even if dst changed since stat.
+	dest, err := out.Stat()
+	if err != nil {
+		return err
+	}
+	if os.SameFile(info, dest) {
+		return fmt.Errorf("copy %s to %s: %w", src, dst, ErrSameFile)
+	}
+	if !dest.Mode().IsRegular() {
+		return pathErr("copy", dst, ErrUnsupportedType)
+	}
+	if prior != nil {
+		if !os.SameFile(prior, dest) {
+			return fmt.Errorf("copy %s: destination changed", dst)
+		}
+		if opts.Update && !info.ModTime().After(dest.ModTime()) {
+			return nil
+		}
+	}
+	if dest.Size() != 0 {
+		if err := out.Truncate(0); err != nil {
+			return err
+		}
+	}
 	if _, err = text.Cat(ctx, out, in); err != nil {
 		return err
 	}
@@ -238,7 +317,7 @@ func copyTree(ctx context.Context, src, dst string, info fs.FileInfo, opts CopyO
 		if !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		dinfo, serr := os.Stat(dst)
+		dinfo, serr := os.Lstat(dst)
 		if serr != nil {
 			return serr
 		}
@@ -257,7 +336,7 @@ func copyTree(ctx context.Context, src, dst string, info fs.FileInfo, opts CopyO
 			errs = append(errs, err)
 			break
 		}
-		s, d := filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())
+		s, d := pathutil.Child(src, entry.Name()), pathutil.Child(dst, entry.Name())
 		child, err := os.Lstat(s)
 		if err == nil {
 			if child.IsDir() {
@@ -283,37 +362,31 @@ func copyTree(ctx context.Context, src, dst string, info fs.FileInfo, opts CopyO
 	return errors.Join(errs...)
 }
 
-// inside reports whether dst is src or lies within it, resolving symlinks in
-// src and in dst's parent where possible.
-func inside(src, dst string) bool {
-	s, err := filepath.Abs(src)
-	if err != nil {
-		return false
-	}
-	if resolved, err := filepath.EvalSymlinks(s); err == nil {
-		s = resolved
-	}
-	d, err := filepath.Abs(dst)
-	if err != nil {
-		return false
-	}
-	d = resolveExisting(d)
-	rel, err := filepath.Rel(s, d)
-	return err == nil && (rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-}
-
-// resolveExisting resolves symlinks in the deepest existing ancestor of the
-// absolute path abs and re-appends the missing components.
-func resolveExisting(abs string) string {
-	var missing []string
-	for p := abs; ; p = filepath.Dir(p) {
-		if resolved, err := filepath.EvalSymlinks(p); err == nil {
-			return filepath.Join(append([]string{resolved}, missing...)...)
+// inside checks the identity of each existing ancestor. Resolve symlinks
+// before cleaning "..", and compare by identity on case-insensitive volumes.
+func inside(src fs.FileInfo, dst string) bool {
+	p := trimSlash(dst)
+	for {
+		resolved, err := RealPath(p)
+		if err == nil {
+			for dir := resolved; ; dir = filepath.Dir(dir) {
+				if info, err := os.Stat(dir); err == nil && os.SameFile(info, src) {
+					return true
+				}
+				if filepath.Dir(dir) == dir {
+					return false
+				}
+			}
 		}
-		if filepath.Dir(p) == p {
-			return abs
+		parent, _ := filepath.Split(p)
+		if parent == "" {
+			parent = "."
 		}
-		missing = append([]string{filepath.Base(p)}, missing...)
+		parent = trimSlash(parent)
+		if parent == p {
+			return false
+		}
+		p = parent
 	}
 }
 
@@ -332,7 +405,7 @@ func Move(ctx context.Context, src, dst string) error {
 	if dinfo, err := os.Lstat(dst); err == nil && os.SameFile(info, dinfo) {
 		return fmt.Errorf("move %s to %s: %w", src, dst, ErrSameFile)
 	}
-	if info.IsDir() && inside(src, dst) {
+	if info.IsDir() && inside(info, dst) {
 		return fmt.Errorf("move %s to %s: %w", src, dst, ErrIntoItself)
 	}
 	err = os.Rename(src, dst)
@@ -402,9 +475,13 @@ func Link(ctx context.Context, target, link string, opts LinkOptions) error {
 // RealPath returns an absolute path with all symlinks resolved. Every
 // component must exist.
 func RealPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	// filepath.Abs cleans ".." before the symlink it follows is resolved.
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = pathutil.Child(cwd, path)
 	}
-	return filepath.EvalSymlinks(abs)
+	return filepath.EvalSymlinks(path)
 }

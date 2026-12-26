@@ -16,6 +16,8 @@ type FSUsage struct {
 	Total      uint64
 	Free       uint64 // free space, including space reserved for root
 	Avail      uint64 // space available to unprivileged users
+	Inodes     uint64 // total file nodes reported by the filesystem
+	FreeInodes uint64 // unused file nodes
 }
 
 // Used returns Total minus Free.

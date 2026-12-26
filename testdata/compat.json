@@ -1,0 +1,160 @@
+{
+  "shared": [
+    {
+      "name": "head-historical-count",
+      "args": ["head", "-2"],
+      "stdin": "red\ngreen\nblue\n",
+      "stdout": "red\ngreen\n"
+    },
+    {
+      "name": "tail-from-start",
+      "args": ["tail", "-n", "+2"],
+      "stdin": "header\nfirst\nlast",
+      "stdout": "first\nlast"
+    },
+    {
+      "name": "sort-numeric-field",
+      "args": ["sort", "-t", ",", "-k2,2n"],
+      "stdin": "pear,10\napple,2\nmelon,-4\n",
+      "stdout": "melon,-4\napple,2\npear,10\n"
+    },
+    {
+      "name": "uniq-adjacent-only",
+      "args": ["uniq", "-d"],
+      "stdin": "a\na\nb\na\nc\nc\nc\n",
+      "stdout": "a\nc\n"
+    },
+    {
+      "name": "sed-range-and-capture",
+      "args": ["sed", "-n", "2,3s/^id=\\([0-9]*\\)$/[\\1]/p"],
+      "stdin": "id=0\nid=13\nid=21\nid=34\n",
+      "stdout": "[13]\n[21]\n"
+    },
+    {
+      "name": "grep-numbered",
+      "args": ["grep", "-n", "^ok"],
+      "stdin": "ok one\nskip\nok two\n",
+      "stdout": "1:ok one\n3:ok two\n"
+    },
+    {
+      "name": "grep-no-match",
+      "args": ["grep", "-c", "missing"],
+      "stdin": "present\n",
+      "stdout": "0\n",
+      "status": 1
+    },
+    {
+      "name": "cut-suppress-undelimited",
+      "args": ["cut", "-s", "-d:", "-f1,3-"],
+      "stdin": "a:b:c:d\nskip\nx::z\n",
+      "stdout": "a:c:d\nx:z\n"
+    },
+    {
+      "name": "paste-uneven-files",
+      "args": ["paste", "-d", ",", "keys", "values"],
+      "files": {"keys": "a\nb\nc\n", "values": "1\n2\n"},
+      "stdout": "a,1\nb,2\nc,\n"
+    },
+    {
+      "name": "diff-normal",
+      "args": ["diff", "left", "right"],
+      "files": {"left": "first\nold\nlast\n", "right": "first\nnew\nlast\n"},
+      "stdout": "2c2\n< old\n---\n> new\n",
+      "status": 1
+    },
+    {
+      "name": "tr-delete-and-squeeze",
+      "args": ["tr", "-ds", "[:digit:]", " "],
+      "stdin": "a 12  b3    c\n",
+      "stdout": "a b c\n"
+    },
+    {
+      "name": "comm-common-lines",
+      "args": ["comm", "-12", "left", "right"],
+      "files": {"left": "a\nb\nd\n", "right": "b\nc\nd\n"},
+      "stdout": "b\nd\n"
+    }
+  ],
+  "gnu": [
+    {
+      "name": "head-omit-last-record",
+      "args": ["head", "--lines=-1"],
+      "stdin": "a\nb\nc\n",
+      "stdout": "a\nb\n"
+    },
+    {
+      "name": "tail-null-records",
+      "args": ["tail", "--zero-terminated", "--lines", "2"],
+      "stdin": "first\u0000two\nlines\u0000last\u0000",
+      "stdout": "two\nlines\u0000last\u0000"
+    },
+    {
+      "name": "sort-version",
+      "args": ["sort", "--version-sort"],
+      "stdin": "v1.10\nv1.2\nv1.1\n",
+      "stdout": "v1.1\nv1.2\nv1.10\n"
+    },
+    {
+      "name": "sort-stable-reverse-key",
+      "args": ["sort", "--stable", "--field-separator=:", "--key=2,2nr"],
+      "stdin": "a:1\nz:9\nb:9\n",
+      "stdout": "z:9\nb:9\na:1\n"
+    },
+    {
+      "name": "grep-literal-long-options",
+      "args": ["grep", "--ignore-case", "--fixed-strings", "--line-number", "--regexp=a.b"],
+      "stdin": "axb\nA.B\na.b\n",
+      "stdout": "2:A.B\n3:a.b\n"
+    },
+    {
+      "name": "cut-complement",
+      "args": ["cut", "--delimiter=,", "--fields=2", "--complement"],
+      "stdin": "a,b,c\nx,y,z\n",
+      "stdout": "a,c\nx,z\n"
+    },
+    {
+      "name": "cat-show-all",
+      "args": ["cat", "--show-all"],
+      "stdin": "a\tb\r\n",
+      "stdout": "a^Ib^M$\n"
+    },
+    {
+      "name": "find-relative-name",
+      "args": ["find", "src", "-type", "f", "-name", "*.txt", "-printf", "%P %s\\n"],
+      "files": {"src/sub/data.txt": "abc", "src/skip.md": "skip"},
+      "stdout": "sub/data.txt 3\n"
+    }
+  ],
+  "bsd": [
+    {
+      "name": "sed-extended-captures",
+      "args": ["sed", "-E", "s/^([a-z]+):([0-9]+)$/\\2 \\1/"],
+      "stdin": "port:8080\nunchanged\n",
+      "stdout": "8080 port\nunchanged\n"
+    },
+    {
+      "name": "look-dictionary-prefix",
+      "args": ["look", "-df", "coo", "words"],
+      "files": {"words": "cat\nco-op\nCOORDINATE\ncot\n"},
+      "stdout": "co-op\nCOORDINATE\n"
+    },
+    {
+      "name": "column-table",
+      "args": ["column", "-t", "-s", ":"],
+      "stdin": "id:value\ncolor:blue\n",
+      "stdout": "id     value\ncolor  blue\n"
+    },
+    {
+      "name": "hexdump-canonical",
+      "args": ["hexdump", "-C"],
+      "stdin": "0123456789abcdef",
+      "stdout": "00000000  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  |0123456789abcdef|\n00000010\n"
+    },
+    {
+      "name": "tagged-checksum",
+      "args": ["sha256sum", "--tag", "sample"],
+      "files": {"sample": "abc"},
+      "stdout": "SHA256 (sample) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+    }
+  ]
+}

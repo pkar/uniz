@@ -249,103 +249,185 @@ func (m *Matcher) Match(line []byte) bool {
 
 // GrepOptions controls Grep output.
 type GrepOptions struct {
-	Invert       bool   // Select non-matching lines.
-	Count        bool   // Print only the number of selected lines.
-	ListMatches  bool   // Print only Name, once, if a line is selected (-l).
-	ListMissing  bool   // Print only Name if no line is selected (-L).
-	LineNumbers  bool   // Prefix lines with their 1-based number.
-	OnlyMatching bool   // Print each match on its own line (ignored with Invert).
-	Quiet        bool   // Print nothing; stop at the first selected line.
-	Name         string // Prefix for output lines when WithName is set.
-	WithName     bool
-	MaxCount     int64 // Stop after this many selected lines; 0 means no limit.
-	Binary       bool  // Report "Binary file NAME matches" instead of lines when src has a NUL byte.
+	Invert         bool   // Select non-matching lines.
+	Count          bool   // Print only the number of selected lines.
+	ListMatches    bool   // Print only Name, once, if a line is selected (-l).
+	ListMissing    bool   // Print only Name if no line is selected (-L).
+	LineNumbers    bool   // Prefix lines with their 1-based number.
+	OnlyMatching   bool   // Print each match on its own line (ignored with Invert).
+	Quiet          bool   // Print nothing; stop at the first selected line.
+	Name           string // Prefix for output lines when WithName is set.
+	WithName       bool
+	MaxCount       int64 // Stop after this many selected lines; 0 means no limit.
+	Binary         bool  // Report "Binary file NAME matches" instead of lines when src has a NUL byte.
+	ZeroTerminated bool  // Read and emit NUL-delimited records.
+	NullFilename   bool  // Follow printed file names with NUL.
+	BeforeContext  int   // Include up to this many preceding lines in full-line output.
+	AfterContext   int   // Include up to this many following lines in full-line output.
 }
 
-// Grep writes the selected lines of src and returns how many were selected.
-// Output lines always end with a newline.
-func Grep(ctx context.Context, dst io.Writer, src io.Reader, m *Matcher, opts GrepOptions) (int64, error) {
+// Match is one selected input record with half-open byte offsets.
+type Match struct {
+	Number int64
+	Text   string
+	Ranges [][]int
+}
+
+// GrepOutput keeps track of context group boundaries across successive files.
+type GrepOutput struct {
+	Writer  io.Writer
+	OnMatch func(Match) error
+	Group   bool // Separate disjoint groups even for explicit zero context (-C0).
+	started bool
+}
+
+// Grep writes selected lines and their context, returning just the selected count.
+func (out *GrepOutput) Grep(ctx context.Context, src io.Reader, m *Matcher, opts GrepOptions) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if opts.BeforeContext < 0 || opts.AfterContext < 0 || opts.MaxCount < 0 {
+		return 0, errors.New("grep: counts must be nonnegative")
+	}
 	br := bufio.NewReaderSize(src, 64*1024)
-	bw := bufio.NewWriter(dst)
+	bw := bufio.NewWriter(out.Writer)
+	var readErr error
 	binary := false
-	if opts.Binary {
-		peek, _ := br.Peek(8 * 1024)
+	term := byte('\n')
+	if opts.ZeroTerminated {
+		term = 0
+	}
+	nameSep := func(sep byte) byte {
+		if opts.NullFilename {
+			return 0
+		}
+		return sep
+	}
+	if opts.Binary && !opts.ZeroTerminated {
+		peek, err := br.Peek(8 * 1024)
+		if err != nil && err != io.EOF {
+			// Peek consumes the error. Process just the bytes obtained
+			// before the failure, without retrying the underlying reader.
+			readErr = err
+			br = bufio.NewReader(bytes.NewReader(peek))
+		}
 		binary = bytes.IndexByte(peek, 0) >= 0
 	}
 	quietOutput := opts.Quiet || opts.Count || opts.ListMatches || opts.ListMissing || binary
-	prefix := func(n int64) {
+	onlyMatching := opts.OnlyMatching && !opts.Invert
+	group := !quietOutput && !onlyMatching && (out.Group || opts.BeforeContext > 0 || opts.AfterContext > 0)
+	writeLine := func(n int64, sep byte, line []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if opts.WithName {
 			bw.WriteString(opts.Name)
-			bw.WriteByte(':')
+			bw.WriteByte(nameSep(sep))
 		}
 		if opts.LineNumbers {
 			bw.WriteString(strconv.FormatInt(n, 10))
-			bw.WriteByte(':')
+			bw.WriteByte(sep)
 		}
+		bw.Write(line)
+		// bufio.Writer retains any earlier write failure.
+		return bw.WriteByte(term)
 	}
-	var selected, lineNo int64
-	var readErr error
-	for opts.MaxCount == 0 || selected < opts.MaxCount {
+
+	// Keep only unprinted lines in a ring. Grow it as input arrives so a
+	// large -B value on a short input costs only the size of that input.
+	var before [][]byte
+	var next, after int
+	var selected, lineNo, lastPrinted int64
+	for opts.MaxCount == 0 || selected < opts.MaxCount || after > 0 {
 		if err := ctx.Err(); err != nil {
 			return selected, errors.Join(err, bw.Flush())
 		}
-		line, err := br.ReadBytes('\n')
-		if len(line) == 0 && err != nil {
-			if err != io.EOF {
-				readErr = err
-			}
+		line, err := br.ReadBytes(term)
+		if err != nil && err != io.EOF {
+			readErr = err
+		}
+		if len(line) == 0 {
 			break
 		}
 		lineNo++
-		line = bytes.TrimSuffix(line, []byte{'\n'})
-		matches := m.Match(line)
-		if matches != opts.Invert {
+		line = bytes.TrimSuffix(line, []byte{term})
+		limit := opts.MaxCount > 0 && selected == opts.MaxCount
+		match := !limit && m.Match(line) != opts.Invert
+		if match {
 			selected++
-			if opts.Quiet || opts.ListMatches || opts.ListMissing {
-				break
-			}
-			if !quietOutput {
-				if opts.OnlyMatching && !opts.Invert {
-					for _, loc := range m.Find(line) {
-						if loc[0] == loc[1] {
-							continue
-						}
-						prefix(lineNo)
-						bw.Write(line[loc[0]:loc[1]])
-						bw.WriteByte('\n')
-					}
-				} else {
-					prefix(lineNo)
-					bw.Write(line)
-					bw.WriteByte('\n')
+			if out.OnMatch != nil {
+				item := Match{Number: lineNo, Text: string(line)}
+				if !opts.Invert {
+					item.Ranges = m.Find(line)
 				}
-			}
-			if bw.Buffered() > 32*1024 {
-				if err := bw.Flush(); err != nil {
+				if err := out.OnMatch(item); err != nil {
 					return selected, err
 				}
 			}
+			if opts.Quiet || opts.ListMatches || opts.ListMissing {
+				break
+			}
+		}
+		switch {
+		case quietOutput:
+		case match && onlyMatching:
+			for _, loc := range m.Find(line) {
+				if loc[0] != loc[1] {
+					if err := writeLine(lineNo, ':', line[loc[0]:loc[1]]); err != nil {
+						return selected, err
+					}
+				}
+			}
+		case match:
+			first := lineNo - int64(len(before))
+			if group && out.started && (lastPrinted == 0 || first > lastPrinted+1) {
+				bw.WriteString("--")
+				bw.WriteByte(term)
+			}
+			for i := range before {
+				index := (next + i) % len(before)
+				if err := writeLine(first+int64(i), '-', before[index]); err != nil {
+					return selected, err
+				}
+				before[index] = nil
+			}
+			before, next = before[:0], 0
+			if err := writeLine(lineNo, ':', line); err != nil {
+				return selected, err
+			}
+			out.started, lastPrinted, after = true, lineNo, opts.AfterContext
+		case after > 0:
+			if err := writeLine(lineNo, '-', line); err != nil {
+				return selected, err
+			}
+			lastPrinted = lineNo
+			after--
+		case group && opts.BeforeContext > 0:
+			if len(before) < opts.BeforeContext {
+				before = append(before, line)
+			} else {
+				before[next] = line
+				next = (next + 1) % len(before)
+			}
 		}
 		if err != nil {
-			if err != io.EOF {
-				readErr = err
-			}
 			break
 		}
 	}
 	switch {
 	case opts.Quiet:
+	case opts.ListMatches || opts.ListMissing:
+		if opts.ListMatches && selected > 0 || opts.ListMissing && selected == 0 {
+			bw.WriteString(opts.Name)
+			bw.WriteByte(nameSep('\n'))
+		}
 	case opts.Count:
 		if opts.WithName {
-			fmt.Fprintf(bw, "%s:", opts.Name)
+			bw.WriteString(opts.Name)
+			bw.WriteByte(nameSep(':'))
 		}
 		fmt.Fprintf(bw, "%d\n", selected)
-	case opts.ListMatches && selected > 0, opts.ListMissing && selected == 0:
-		fmt.Fprintf(bw, "%s\n", opts.Name)
-	case binary && selected > 0 && !opts.ListMissing && !opts.ListMatches:
+	case binary && selected > 0:
 		fmt.Fprintf(bw, "Binary file %s matches\n", opts.Name)
 	}
 	return selected, errors.Join(readErr, bw.Flush())

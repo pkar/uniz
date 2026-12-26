@@ -149,7 +149,8 @@ func ParseMode(spec string) (ModeChange, error) {
 
 // ChmodOptions controls Chmod.
 type ChmodOptions struct {
-	Recursive bool // Also change everything below directories; symlinks inside are skipped.
+	Recursive bool                                               // Also change everything below directories; symlinks inside are skipped.
+	Report    func(path string, before, after fs.FileMode) error // Called after successful chmod.
 }
 
 // Chmod applies change to path, following a symlink operand like chmod(1).
@@ -163,8 +164,16 @@ func Chmod(ctx context.Context, path string, change ModeChange, opts ChmodOption
 	if err != nil {
 		return err
 	}
+	var reportErr error
 	apply := func(p string, info fs.FileInfo) error {
-		return os.Chmod(p, change(info.Mode(), info.IsDir())&permMask)
+		mode := change(info.Mode(), info.IsDir()) & permMask
+		if err := os.Chmod(p, mode); err != nil {
+			return err
+		}
+		if opts.Report != nil {
+			reportErr = opts.Report(p, info.Mode()&permMask, mode)
+		}
+		return reportErr
 	}
 	if err := apply(path, info); err != nil || !opts.Recursive || !info.IsDir() {
 		return err
@@ -184,6 +193,9 @@ func Chmod(ctx context.Context, path string, change ModeChange, opts ChmodOption
 		info, err := d.Info()
 		if err == nil {
 			err = apply(p, info)
+		}
+		if reportErr != nil {
+			return reportErr
 		}
 		if err != nil {
 			errs = append(errs, err)

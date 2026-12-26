@@ -7,12 +7,19 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/pkar/uniz/internal/pathutil"
 )
 
 // Evaluate returns the value of a test(1) expression, using POSIX rules for
 // one to four arguments and precedence parsing (! > -a > -o, parentheses)
 // beyond that. Errors indicate bad syntax or invalid integers.
 func Evaluate(args []string) (bool, error) {
+	return EvaluateIn("", args)
+}
+
+// EvaluateIn resolves only the operands of filesystem tests against dir.
+func EvaluateIn(dir string, args []string) (bool, error) {
 	switch len(args) {
 	case 0:
 		return false, nil
@@ -23,12 +30,12 @@ func Evaluate(args []string) (bool, error) {
 			return args[1] == "", nil
 		}
 		if unaryOps[args[0]] {
-			return unary(args[0], args[1])
+			return unary(dir, args[0], args[1])
 		}
 		return false, fmt.Errorf("%s: unary operator expected", args[0])
 	case 3:
 		if binaryOps[args[1]] {
-			return binary(args[0], args[1], args[2])
+			return binary(dir, args[0], args[1], args[2])
 		}
 		if args[1] == "-a" || args[1] == "-o" {
 			l, r := args[0] != "", args[2] != ""
@@ -38,7 +45,7 @@ func Evaluate(args []string) (bool, error) {
 			return l || r, nil
 		}
 		if args[0] == "!" {
-			v, err := Evaluate(args[1:])
+			v, err := EvaluateIn(dir, args[1:])
 			return !v, err
 		}
 		if args[0] == "(" && args[2] == ")" {
@@ -47,14 +54,14 @@ func Evaluate(args []string) (bool, error) {
 		return false, fmt.Errorf("%s: binary operator expected", args[1])
 	case 4:
 		if args[0] == "!" {
-			v, err := Evaluate(args[1:])
+			v, err := EvaluateIn(dir, args[1:])
 			return !v, err
 		}
 		if args[0] == "(" && args[3] == ")" {
-			return Evaluate(args[1:3])
+			return EvaluateIn(dir, args[1:3])
 		}
 	}
-	p := &parser{args: args}
+	p := &parser{dir: dir, args: args}
 	v, err := p.or()
 	if err == nil && p.i < len(args) {
 		err = fmt.Errorf("unexpected argument %q", args[p.i])
@@ -75,6 +82,7 @@ func init() {
 }
 
 type parser struct {
+	dir  string
 	args []string
 	i    int
 }
@@ -131,22 +139,25 @@ func (p *parser) primary() (bool, error) {
 	}
 	if p.i+2 < len(a) && binaryOps[a[p.i+1]] {
 		p.i += 3
-		return binary(a[p.i-3], a[p.i-2], a[p.i-1])
+		return binary(p.dir, a[p.i-3], a[p.i-2], a[p.i-1])
 	}
 	if unaryOps[a[p.i]] && p.i+1 < len(a) {
 		p.i += 2
-		return unary(a[p.i-2], a[p.i-1])
+		return unary(p.dir, a[p.i-2], a[p.i-1])
 	}
 	p.i++
 	return a[p.i-1] != "", nil
 }
 
-func unary(op, arg string) (bool, error) {
+func unary(dir, op, arg string) (bool, error) {
 	switch op {
 	case "-n":
 		return arg != "", nil
 	case "-z":
 		return arg == "", nil
+	}
+	arg = pathutil.From(dir, arg)
+	switch op {
 	case "-h", "-L":
 		info, err := os.Lstat(arg)
 		return err == nil && info.Mode()&fs.ModeSymlink != 0, nil
@@ -197,7 +208,7 @@ func integer(s string) (int64, error) {
 	return v, nil
 }
 
-func binary(l, op, r string) (bool, error) {
+func binary(dir, l, op, r string) (bool, error) {
 	switch op {
 	case "=", "==":
 		return l == r, nil
@@ -208,8 +219,8 @@ func binary(l, op, r string) (bool, error) {
 	case ">":
 		return l > r, nil
 	case "-nt", "-ot", "-ef":
-		li, lerr := os.Stat(l)
-		ri, rerr := os.Stat(r)
+		li, lerr := os.Stat(pathutil.From(dir, l))
+		ri, rerr := os.Stat(pathutil.From(dir, r))
 		switch op {
 		case "-nt":
 			return lerr == nil && (rerr != nil || li.ModTime().After(ri.ModTime())), nil

@@ -1,7 +1,28 @@
 // Package pathutil implements Unix path-string operations without accessing disk.
 package pathutil
 
-import "strings"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Child appends a file name without cleaning symlink/.. in the parent.
+func Child(parent, name string) string {
+	if parent == "" || os.IsPathSeparator(parent[len(parent)-1]) {
+		return parent + name
+	}
+	return parent + string(filepath.Separator) + name
+}
+
+// From resolves a relative operand against dir, preserving empty operands
+// and symlink/.. components for the filesystem to interpret.
+func From(dir, name string) string {
+	if name == "" || filepath.IsAbs(name) {
+		return name
+	}
+	return Child(dir, name)
+}
 
 // BaseName removes directory components, trailing slashes, and an optional
 // suffix. A suffix equal to the whole basename is not removed. All-slash paths

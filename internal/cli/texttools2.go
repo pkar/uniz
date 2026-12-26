@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"io/fs"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/pkar/uniz/internal/digest"
+	"github.com/pkar/uniz/internal/runenv"
 	"github.com/pkar/uniz/internal/split"
 	"github.com/pkar/uniz/internal/text"
 )
@@ -49,15 +50,6 @@ line. The first line keeps its indentation; later lines use the second's.
 `
 
 func runFmt(ctx context.Context, s stdio, args []string) error {
-	args = append([]string(nil), args...)
-	for i, a := range args {
-		if a == "--" {
-			break
-		}
-		if len(a) > 1 && a[0] == '-' && strings.Trim(a[1:], "0123456789") == "" {
-			args[i] = "-w" + a[1:]
-		}
-	}
 	o, err := parseOptions("fmt", args, "su", "w")
 	if err != nil {
 		return err
@@ -129,14 +121,14 @@ func runUnexpand(ctx context.Context, s stdio, args []string) error {
 }
 
 // openTwo opens two operands, at most one of which may be "-" (stdin).
-func openTwo(command string, operands []string, stdin io.Reader) (a, b io.Reader, closeAll func(), err error) {
+func openTwo(ctx context.Context, command string, operands []string, stdin io.Reader) (a, b io.Reader, closeAll func(), err error) {
 	if len(operands) != 2 {
 		return nil, nil, nil, usageErr("%s: expected two files", command)
 	}
 	if operands[0] == "-" && operands[1] == "-" {
 		return nil, nil, nil, usageErr("%s: only one input may be stdin", command)
 	}
-	var files []*os.File
+	var files []fs.File
 	closeAll = func() {
 		for _, f := range files {
 			f.Close()
@@ -146,7 +138,7 @@ func openTwo(command string, operands []string, stdin io.Reader) (a, b io.Reader
 		if p == "-" {
 			return stdin, nil
 		}
-		f, err := os.Open(p)
+		f, err := runenv.Open(ctx, p)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", command, err)
 		}
@@ -163,24 +155,27 @@ func openTwo(command string, operands []string, stdin io.Reader) (a, b io.Reader
 	return a, b, closeAll, nil
 }
 
-const commHelp = `Usage: uniz comm [-123] [--] FILE1 FILE2
+const commHelp = `Usage: uniz comm [-123z] [--] FILE1 FILE2
 Compare two sorted files ("-" is stdin). Column 1 holds lines only in FILE1,
 column 2 lines only in FILE2, column 3 lines in both, separated by tabs.
   -1, -2, -3  suppress that column
+  -z, --zero-terminated  use NUL instead of newline for input and output
 Lines are compared bytewise; inputs are not checked for order.
 `
 
 func runComm(ctx context.Context, s stdio, args []string) error {
-	o, err := parseOptions("comm", args, "123", "")
+	o, err := parseOptionsWithLong("comm", args, "123z", "", map[string]bool{"zero-terminated": false})
 	if err != nil {
 		return err
 	}
-	a, b, closeAll, err := openTwo("comm", o.operands, s.in)
+	a, b, closeAll, err := openTwo(ctx, "comm", o.operands, s.in)
 	if err != nil {
 		return err
 	}
 	defer closeAll()
-	if err := text.Comm(ctx, s.out, a, b, text.CommOptions{Suppress1: o.set['1'], Suppress2: o.set['2'], Suppress3: o.set['3']}); err != nil {
+	opts := text.CommOptions{Suppress1: o.set['1'], Suppress2: o.set['2'], Suppress3: o.set['3'],
+		ZeroTerminated: o.set['z'] || o.hasLong("zero-terminated")}
+	if err := text.Comm(ctx, s.out, a, b, opts); err != nil {
 		return fmt.Errorf("comm: %w", err)
 	}
 	return nil
@@ -241,7 +236,7 @@ func runJoin(ctx context.Context, s stdio, args []string) error {
 			return usageErr("join: %v", err)
 		}
 	}
-	a, b, closeAll, err := openTwo("join", o.operands, s.in)
+	a, b, closeAll, err := openTwo(ctx, "join", o.operands, s.in)
 	if err != nil {
 		return err
 	}
@@ -330,7 +325,7 @@ func runSplit(ctx context.Context, s stdio, args []string) error {
 	}
 	var src io.Reader = s.in
 	if len(o.operands) > 0 && o.operands[0] != "-" {
-		f, err := os.Open(o.operands[0])
+		f, err := runenv.Open(ctx, o.operands[0])
 		if err != nil {
 			return fmt.Errorf("split: %w", err)
 		}
@@ -350,6 +345,10 @@ func runSplit(ctx context.Context, s stdio, args []string) error {
 		}
 		src, opts.Size = strings.NewReader(string(data)), int64(len(data))
 	}
+	if opts.Prefix == "" {
+		opts.Prefix = "x"
+	}
+	opts.Prefix = runenv.Path(ctx, opts.Prefix)
 	if _, err := split.Split(ctx, src, opts); err != nil {
 		return fmt.Errorf("split: %w", err)
 	}
@@ -386,13 +385,17 @@ func runCsplit(ctx context.Context, s stdio, args []string) error {
 	}
 	var src io.Reader = s.in
 	if o.operands[0] != "-" {
-		f, err := os.Open(o.operands[0])
+		f, err := runenv.Open(ctx, o.operands[0])
 		if err != nil {
 			return fmt.Errorf("csplit: %w", err)
 		}
 		defer f.Close()
 		src = f
 	}
+	if opts.Prefix == "" {
+		opts.Prefix = "xx"
+	}
+	opts.Prefix = runenv.Path(ctx, opts.Prefix)
 	_, sizes, err := split.Csplit(ctx, src, o.operands[1:], opts)
 	if !o.set['s'] {
 		out := &outputWriter{w: s.out}
@@ -488,7 +491,7 @@ func runOd(ctx context.Context, s stdio, args []string) error {
 			readers = append(readers, s.in)
 			continue
 		}
-		f, err := os.Open(p)
+		f, err := runenv.Open(ctx, p)
 		if err != nil {
 			return fmt.Errorf("od: %w", err)
 		}
@@ -530,22 +533,23 @@ func runBase32(ctx context.Context, s stdio, args []string) error {
 	})
 }
 
-const shufHelp = `Usage: uniz shuf [-r] [-n COUNT] [--] [file]
-       uniz shuf -e [-r] [-n COUNT] [--] [items...]
-       uniz shuf -i LO-HI [-r] [-n COUNT]
+const shufHelp = `Usage: uniz shuf [-rz] [-n COUNT] [--] [file]
+       uniz shuf -e [-rz] [-n COUNT] [--] [items...]
+       uniz shuf -i LO-HI [-rz] [-n COUNT]
 Write input lines, items, or the integers LO..HI in random order.
   -n COUNT  output at most COUNT lines
   -r        pick with replacement; without -n this repeats until stopped
+  -z, --zero-terminated  use NUL instead of newline for input and output
 `
 
 var rangeRE = regexp.MustCompile(`^(\d+)-(\d+)$`)
 
 func runShuf(ctx context.Context, s stdio, args []string) error {
-	o, err := parseOptions("shuf", args, "er", "in")
+	o, err := parseOptionsWithLong("shuf", args, "erz", "in", map[string]bool{"zero-terminated": false})
 	if err != nil {
 		return err
 	}
-	opts := text.ShuffleOptions{Count: -1, Repeat: o.set['r']}
+	opts := text.ShuffleOptions{Count: -1, Repeat: o.set['r'], ZeroTerminated: o.set['z'] || o.hasLong("zero-terminated")}
 	if v, ok := o.values['n']; ok {
 		if opts.Count, err = strconv.Atoi(v); err != nil || opts.Count < 0 {
 			return usageErr("shuf: invalid line count %q", v)
@@ -567,7 +571,10 @@ func runShuf(ctx context.Context, s stdio, args []string) error {
 		if err1 != nil || err2 != nil || hi < lo-1 || hi-lo >= 1<<24 {
 			return usageErr("shuf: invalid input range %q", o.values['i'])
 		}
-		for n := lo; n <= hi; n++ {
+		for n := range text.Sequence(lo, 1, hi) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			items = append(items, strconv.FormatInt(n, 10))
 		}
 	default:
@@ -577,7 +584,7 @@ func runShuf(ctx context.Context, s stdio, args []string) error {
 		out := &outputWriter{w: io.Discard}
 		err := eachInput(ctx, "shuf", inputPaths(o.operands), s.in, out, func(_ string, r io.Reader) error {
 			var err error
-			items, err = text.ReadLines(ctx, r)
+			items, err = text.ReadRecords(ctx, r, opts.ZeroTerminated)
 			return err
 		})
 		if err != nil {

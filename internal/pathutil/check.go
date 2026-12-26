@@ -17,6 +17,12 @@ type CheckOptions struct {
 // Portable it checks common limits (4095-byte paths, 255-byte names) and that
 // existing leading components are directories.
 func CheckPath(path string, opts CheckOptions) error {
+	return CheckPathIn("", path, opts)
+}
+
+// CheckPathIn tests existing prefixes relative to dir, but applies length
+// and portability rules to the supplied name alone.
+func CheckPathIn(dir, path string, opts CheckOptions) error {
 	if path == "" {
 		return errors.New("empty file name")
 	}
@@ -46,7 +52,7 @@ func CheckPath(path string, opts CheckOptions) error {
 			continue
 		}
 		prefix := strings.Join(parts[:i+1], "/")
-		if info, err := os.Stat(prefix); err == nil && !info.IsDir() {
+		if info, err := os.Stat(From(dir, prefix)); err == nil && !info.IsDir() {
 			return fmt.Errorf("%q: %s is not a directory", path, prefix)
 		}
 	}

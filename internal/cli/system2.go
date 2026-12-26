@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/pkar/uniz/internal/fileops"
 	"github.com/pkar/uniz/internal/ls"
 	"github.com/pkar/uniz/internal/pathutil"
+	"github.com/pkar/uniz/internal/runenv"
 	"github.com/pkar/uniz/internal/sysinfo"
 )
 
@@ -65,7 +68,7 @@ func runStat(ctx context.Context, s stdio, args []string) error {
 	}
 	out := &outputWriter{w: s.out}
 	return forEach(ctx, "stat", o.operands, func(p string) error {
-		si, err := fileops.Stat(p, o.set['L'])
+		si, err := fileops.StatContext(ctx, p, o.set['L'])
 		if err != nil {
 			return err
 		}
@@ -74,7 +77,7 @@ func runStat(ctx context.Context, s stdio, args []string) error {
 	})
 }
 
-const duHelp = `Usage: uniz du [-abchks] [-d DEPTH] [--] [paths...]
+const duHelp = `Usage: uniz du [-abchklLsx] [-d DEPTH] [--exclude=GLOB] [--] [paths...]
 Print the space used by each directory (default "."), children first.
   -a        also print files
   -s        print only a total for each operand (same as -d 0)
@@ -83,15 +86,25 @@ Print the space used by each directory (default "."), children first.
   -k        sizes in 1024-byte blocks, rounded up (the default)
   -h        sizes like 1.1K, 15M
   -b        apparent sizes in bytes rather than allocated space
-Symbolic links are not followed and hard-linked files are counted once.
+  -l        count each hard link independently
+  -L        follow symbolic links and report directory cycles
+  -x        stay on each operand's filesystem
+  --exclude=GLOB  skip matching names or paths (repeatable)
 `
 
 func runDu(ctx context.Context, s stdio, args []string) error {
-	o, err := parseOptions("du", args, "abchks", "d")
+	o, err := parseOptionsWithLong("du", args, "abchklLsx", "d", map[string]bool{"exclude": true})
 	if err != nil {
 		return err
 	}
-	opts := fileops.DuOptions{All: o.set['a'], MaxDepth: -1, Apparent: o.set['b']}
+	opts := fileops.DuOptions{All: o.set['a'], MaxDepth: -1, Apparent: o.set['b'],
+		CountLinks: o.set['l'], Dereference: o.set['L'], OneFileSystem: o.set['x']}
+	for _, pat := range o.long {
+		if _, err := filepath.Match(pat.value, ""); err != nil {
+			return usageErr("du: invalid exclude glob %q", pat.value)
+		}
+		opts.Exclude = append(opts.Exclude, pat.value)
+	}
 	if v, ok := o.values['d']; ok {
 		if opts.MaxDepth, err = strconv.Atoi(v); err != nil || opts.MaxDepth < 0 {
 			return usageErr("du: invalid depth %q", v)
@@ -132,20 +145,28 @@ func runDu(ctx context.Context, s stdio, args []string) error {
 	return errors.Join(err, out.err)
 }
 
-const dfHelp = `Usage: uniz df [-hkPT] [--] [paths...]
+const dfHelp = `Usage: uniz df [-hikPT] [-t TYPE] [-x TYPE] [--] [paths...]
 Report size, used, and available space of the filesystems holding paths, or
 of every mounted filesystem with a non-zero size.
   -k  sizes in 1024-byte blocks (the default)
   -h  sizes like 1.1G
   -P  POSIX output format
   -T  include the filesystem type
+  -i  show inode counts instead of bytes
+  -t TYPE  include this filesystem type (repeatable)
+  -x TYPE  exclude this filesystem type (repeatable)
 Not supported on Windows.
 `
 
 func runDf(ctx context.Context, s stdio, args []string) error {
-	o, err := parseOptions("df", args, "hkPT", "")
+	o, err := parseOptions("df", args, "hikPT", "tx")
 	if err != nil {
 		return err
+	}
+	for _, typ := range o.lists['t'] {
+		if slices.Contains(o.lists['x'], typ) {
+			return usageErr("df: conflicting type filters for %q", typ)
+		}
 	}
 	var rows []sysinfo.FSUsage
 	if len(o.operands) == 0 {
@@ -154,7 +175,7 @@ func runDf(ctx context.Context, s stdio, args []string) error {
 		}
 	} else {
 		err = forEach(ctx, "df", o.operands, func(p string) error {
-			u, err := sysinfo.DiskFree(p)
+			u, err := sysinfo.DiskFree(runenv.Path(ctx, p))
 			if err != nil {
 				return fmt.Errorf("%s: %w", p, err)
 			}
@@ -164,6 +185,9 @@ func runDf(ctx context.Context, s stdio, args []string) error {
 	}
 	human := o.set['h'] && !o.set['P']
 	size := func(n uint64) string {
+		if o.set['i'] {
+			return strconv.FormatUint(n, 10)
+		}
 		if human {
 			return ls.HumanSize(int64(min(n, 1<<62)))
 		}
@@ -171,6 +195,8 @@ func runDf(ctx context.Context, s stdio, args []string) error {
 	}
 	header := []string{"Filesystem", "1K-blocks", "Used", "Available", "Use%", "Mounted on"}
 	switch {
+	case o.set['i']:
+		header = []string{"Filesystem", "Inodes", "IUsed", "IFree", "IUse%", "Mounted on"}
 	case human:
 		header = []string{"Filesystem", "Size", "Used", "Avail", "Use%", "Mounted on"}
 	case o.set['P']:
@@ -181,15 +207,32 @@ func runDf(ctx context.Context, s stdio, args []string) error {
 	}
 	table := [][]string{header}
 	for _, r := range rows {
-		pct := "-"
-		if used := r.Used(); used+r.Avail > 0 {
-			pct = strconv.FormatUint((used*100+used+r.Avail-1)/(used+r.Avail), 10) + "%"
+		if o.set['t'] && !slices.Contains(o.lists['t'], r.Type) || slices.Contains(o.lists['x'], r.Type) {
+			continue
 		}
-		cells := []string{r.Filesystem, size(r.Total), size(r.Used()), size(r.Avail), pct, r.MountPoint}
+		total, used, avail := r.Total, r.Used(), r.Avail
+		if o.set['i'] {
+			total, avail = r.Inodes, min(r.FreeInodes, r.Inodes)
+			used = total - avail
+		}
+		pct := "-"
+		if sum := used + avail; sum > 0 && sum >= used {
+			// Inode totals can approach MaxUint64.
+			hi, lo := bits.Mul64(used, 100)
+			q, rem := bits.Div64(hi, lo, sum)
+			if rem != 0 {
+				q++
+			}
+			pct = strconv.FormatUint(q, 10) + "%"
+		}
+		cells := []string{r.Filesystem, size(total), size(used), size(avail), pct, r.MountPoint}
 		if o.set['T'] {
 			cells = append(cells[:1], append([]string{r.Type}, cells[1:]...)...)
 		}
 		table = append(table, cells)
+	}
+	if len(table) == 1 && err == nil && (o.set['t'] || o.set['x']) {
+		return errors.New("df: no matching filesystems")
 	}
 	// Left-align text columns (name, type, mount point); right-align numbers.
 	widths := make([]int, len(header))
@@ -252,6 +295,7 @@ func runInstall(ctx context.Context, s stdio, args []string) error {
 			return usageErr("install: missing directory operand")
 		}
 		return forEach(ctx, "install", o.operands, func(dir string) error {
+			dir = runenv.Path(ctx, dir)
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return err
 			}
@@ -263,6 +307,7 @@ func runInstall(ctx context.Context, s stdio, args []string) error {
 	}
 	opts := fileops.InstallOptions{Mode: mode, MakeParents: o.set['D'], PreserveTimes: o.set['p']}
 	srcs, dst := o.operands[:len(o.operands)-1], o.operands[len(o.operands)-1]
+	dst = runenv.Path(ctx, dst)
 	info, statErr := os.Stat(dst)
 	isDir := statErr == nil && info.IsDir()
 	if len(srcs) > 1 && !isDir {
@@ -273,7 +318,7 @@ func runInstall(ctx context.Context, s stdio, args []string) error {
 		if isDir {
 			target = filepath.Join(dst, filepath.Base(src))
 		}
-		return fileops.Install(ctx, src, target, opts)
+		return fileops.Install(ctx, runenv.Path(ctx, src), target, opts)
 	})
 }
 
@@ -301,7 +346,7 @@ func runShred(ctx context.Context, _ stdio, args []string) error {
 			return err
 		}
 	}
-	return forEach(ctx, "shred", o.operands, func(p string) error { return fileops.Shred(ctx, p, opts) })
+	return forEach(ctx, "shred", o.operands, func(p string) error { return fileops.Shred(ctx, runenv.Path(ctx, p), opts) })
 }
 
 const syncHelp = `Usage: uniz sync [--] [files...]
@@ -320,7 +365,7 @@ func runSync(ctx context.Context, _ stdio, args []string) error {
 		}
 		return nil
 	}
-	return forEach(ctx, "sync", o.operands, fileops.SyncFile)
+	return forEach(ctx, "sync", o.operands, func(p string) error { return fileops.SyncFile(runenv.Path(ctx, p)) })
 }
 
 const mkfifoHelp = `Usage: uniz mkfifo [-m MODE] [--] names...
@@ -345,7 +390,7 @@ func runMkfifo(ctx context.Context, _ stdio, args []string) error {
 		mode = change(0o666, false)
 	}
 	return forEach(ctx, "mkfifo", o.operands, func(p string) error {
-		return fileops.Mkfifo(p, mode, o.set['m'])
+		return fileops.Mkfifo(runenv.Path(ctx, p), mode, o.set['m'])
 	})
 }
 
@@ -417,7 +462,7 @@ Print the login name from the LOGNAME environment variable, which login and
 sshd set. Unlike whoami, this is the user who logged in, even after su.
 `
 
-func runLogname(_ context.Context, s stdio, args []string) error {
+func runLogname(ctx context.Context, s stdio, args []string) error {
 	o, err := parseOptions("logname", args, "", "")
 	if err != nil {
 		return err
@@ -425,9 +470,9 @@ func runLogname(_ context.Context, s stdio, args []string) error {
 	if len(o.operands) > 0 {
 		return usageErr("logname: extra operand %q", o.operands[0])
 	}
-	name, err := sysinfo.LoginName()
-	if err != nil {
-		return fmt.Errorf("logname: %w", err)
+	name, _ := runenv.Lookup(ctx, "LOGNAME")
+	if name == "" {
+		return errors.New("logname: no login name")
 	}
 	_, err = fmt.Fprintln(s.out, name)
 	return err
@@ -450,7 +495,7 @@ func runPathchk(ctx context.Context, _ stdio, args []string) error {
 		return usageErr("pathchk: missing operand")
 	}
 	opts := pathutil.CheckOptions{Portable: o.set['p'], Extra: o.set['P']}
-	return forEach(ctx, "pathchk", o.operands, func(p string) error { return pathutil.CheckPath(p, opts) })
+	return forEach(ctx, "pathchk", o.operands, func(p string) error { return pathutil.CheckPathIn(runenv.Get(ctx).Dir, p, opts) })
 }
 
 const niceHelp = `Usage: uniz nice [-n ADJUSTMENT | -ADJUSTMENT] [program [args...]]
@@ -544,19 +589,25 @@ func runNohup(ctx context.Context, s stdio, args []string) error {
 	if len(args) == 0 {
 		return usageErr("nohup: missing program")
 	}
+	if runenv.Get(ctx).Allow != nil {
+		return runenv.ErrDenied
+	}
 	p := process{argv: args, stdin: s.in, delay: detach}
 	if isTerminal(s.in) {
 		p.stdin = nil
 	}
 	child := s
 	if isTerminal(s.out) {
-		f, err := os.OpenFile("nohup.out", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		f, err := os.OpenFile(runenv.Path(ctx, "nohup.out"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 		if err != nil {
-			home, herr := os.UserHomeDir()
-			if herr != nil {
+			home, _ := runenv.Lookup(ctx, "HOME")
+			if runenv.Get(ctx).Env == nil {
+				home, _ = os.UserHomeDir()
+			}
+			if home == "" {
 				return &ExitError{Code: 125, Err: fmt.Errorf("nohup: %w", err)}
 			}
-			if f, err = os.OpenFile(filepath.Join(home, "nohup.out"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err != nil {
+			if f, err = os.OpenFile(runenv.Path(ctx, pathutil.Child(home, "nohup.out")), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err != nil {
 				return &ExitError{Code: 125, Err: fmt.Errorf("nohup: %w", err)}
 			}
 		}
@@ -676,7 +727,8 @@ func runTime(ctx context.Context, s stdio, args []string) error {
 	p := process{argv: args, stdin: s.in, done: func(cmd *exec.Cmd) { state = cmd.ProcessState }}
 	err := p.run(ctx, s, "time")
 	if state != nil {
-		fmt.Fprintf(s.err, "real %.2f\nuser %.2f\nsys %.2f\n", time.Since(start).Seconds(), state.UserTime().Seconds(), state.SystemTime().Seconds())
+		_, writeErr := fmt.Fprintf(s.err, "real %.2f\nuser %.2f\nsys %.2f\n", time.Since(start).Seconds(), state.UserTime().Seconds(), state.SystemTime().Seconds())
+		return errors.Join(err, writeErr)
 	}
 	return err
 }

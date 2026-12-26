@@ -143,7 +143,7 @@ func TestPrintf(t *testing.T) {
 		{"no newline", []string{"printf", "no newline"}, "", "no newline", 0},
 		{"format escapes", []string{"printf", `\101\x42\t\"\n`}, "", "AB\t\"\n", 0},
 		{"percent", []string{"printf", `%%\n`}, "", "%\n", 0},
-		{"bad conversion", []string{"printf", "%q"}, "", "", 1},
+		{"bad conversion", []string{"printf", "%Q"}, "", "", 1},
 		{"missing conversion", []string{"printf", "a%5"}, "", "a", 1},
 		{"no format", []string{"printf"}, "", "", 2},
 		{"missing args", []string{"printf", `%s|%d\n`}, "", "|0\n", 0},

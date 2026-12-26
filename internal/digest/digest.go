@@ -62,17 +62,77 @@ func Sum(ctx context.Context, alg Algorithm, src io.Reader) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// ParseLine parses a "<hex>  <name>" or "<hex> *<name>" checksum line as
-// written by sha256sum and friends.
+var escapeName = strings.NewReplacer("\\", "\\\\", "\n", "\\n", "\r", "\\r")
+
+// EscapedName returns the marker for the beginning of the line and the
+// escaped file name used in GNU-style checksum files.
+func EscapedName(name string) (prefix, encoded string) {
+	if !strings.ContainsAny(name, "\\\n\r") {
+		return "", name
+	}
+	return "\\", escapeName.Replace(name)
+}
+
+// FormatLine formats a GNU or BSD-tagged checksum, without the terminator.
+func FormatLine(alg Algorithm, sum, name string, tagged, zero bool) string {
+	prefix := ""
+	if !zero {
+		prefix, name = EscapedName(name)
+	}
+	if tagged {
+		return prefix + strings.ToUpper(string(alg)) + " (" + name + ") = " + sum
+	}
+	return prefix + sum + "  " + name
+}
+
+// ParseLine accepts GNU and BSD-tagged lines, including escaped filenames.
 func ParseLine(line string) (sum, name string, ok bool) {
-	sum, rest, found := strings.Cut(strings.TrimSuffix(line, "\r"), " ")
-	if !found || sum == "" || len(rest) < 2 || rest[0] != ' ' && rest[0] != '*' {
+	line, escaped := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "\\")
+	sum, rest, found := strings.Cut(line, " ")
+	if !found || sum == "" || len(rest) < 2 {
 		return "", "", false
 	}
-	if _, err := hex.DecodeString(sum); err != nil {
+	switch rest[0] {
+	case ' ', '*':
+		name = rest[1:]
+	case '(':
+		h, err := New(Algorithm(strings.ToLower(sum)))
+		pos := strings.LastIndex(rest, ") = ")
+		if err != nil || pos <= 1 || len(rest)-pos-4 != h.Size()*2 {
+			return "", "", false
+		}
+		name, sum = rest[1:pos], rest[pos+4:]
+	default:
 		return "", "", false
 	}
-	return strings.ToLower(sum), rest[1:], true
+	if _, err := hex.DecodeString(sum); err != nil || strings.ContainsAny(name, "\x00\n") {
+		return "", "", false
+	}
+	if escaped {
+		var b strings.Builder
+		for i := 0; i < len(name); i++ {
+			if name[i] != '\\' {
+				b.WriteByte(name[i])
+				continue
+			}
+			i++
+			if i == len(name) {
+				return "", "", false
+			}
+			switch name[i] {
+			case '\\':
+				b.WriteByte('\\')
+			case 'r':
+				b.WriteByte('\r')
+			case 'n':
+				b.WriteByte('\n')
+			default:
+				return "", "", false
+			}
+		}
+		name = b.String()
+	}
+	return strings.ToLower(sum), name, true
 }
 
 var crcTable = func() (t [256]uint32) {

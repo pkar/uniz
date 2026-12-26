@@ -35,7 +35,7 @@ func TestRun(t *testing.T) {
 		{"after path", []string{"ls", ".", "-A"}, 0, "-file\n.hidden\na\n", ""},
 		{"literal", []string{"ls", "--", "-file"}, 0, "-file\n", ""},
 		{"bad flag", []string{"ls", "-z"}, 2, "", "unknown option"},
-		{"bad long", []string{"ls", "--all"}, 2, "", "unknown option"},
+		{"bad long", []string{"ls", "--unknown"}, 2, "", "unknown option"},
 		{"missing", []string{"ls", "missing", "a"}, 1, "a\n", "missing"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

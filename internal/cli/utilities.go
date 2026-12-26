@@ -5,17 +5,53 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"io/fs"
+	"path/filepath"
 	"strings"
 
+	"github.com/pkar/uniz/internal/fileops"
 	"github.com/pkar/uniz/internal/pwd"
+	"github.com/pkar/uniz/internal/runenv"
 	"github.com/pkar/uniz/internal/text"
 )
 
-const catHelp = `Usage: uniz cat [--] [files...]
-Copy files unchanged to stdout. No files or '-' reads stdin.
-Supported options: --help, --. Numbering and display flags are not yet supported.
+const catHelp = `Usage: uniz cat [-nbsveEtTA] [--] [files...]
+Copy files to stdout as one continuous stream. No files or '-' reads stdin.
+  -n  number all output lines
+  -b  number only nonempty lines (overrides -n)
+  -s  squeeze consecutive empty lines into one
+  -v  show nonprinting bytes as ^ and M- sequences except tabs and newlines
+  -E  show $ before each newline and ^M$ for CRLF
+  -T  show tabs as ^I
+  -e  same as -vE
+  -t  same as -vT
+  -A  same as -vET
 `
+
+func runCat(ctx context.Context, s stdio, args []string) error {
+	o, err := parseOptions("cat", args, "nbsveEtTA", "")
+	if err != nil {
+		return err
+	}
+	dst := &outputWriter{w: s.out}
+	stream := text.NewCatStream(ctx, dst, text.CatOptions{
+		Number:          o.set['n'],
+		NumberNonblank:  o.set['b'],
+		SqueezeBlank:    o.set['s'],
+		ShowNonprinting: o.set['v'] || o.set['e'] || o.set['t'] || o.set['A'],
+		ShowEnds:        o.set['E'] || o.set['e'] || o.set['A'],
+		ShowTabs:        o.set['T'] || o.set['t'] || o.set['A'],
+	})
+	err = eachInput(ctx, "cat", inputPaths(o.operands), s.in, dst, func(_ string, r io.Reader) error {
+		if err := fileops.CheckCatFiles(ctx, s.out, r); err != nil {
+			return err
+		}
+		return stream.Copy(r)
+	})
+	_, flushErr := stream.Finish()
+	return errors.Join(err, flushErr)
+}
+
 const wcHelp = `Usage: uniz wc [-lwcm] [--] [files...]
   -l  count newline bytes
   -w  count words separated by Unicode whitespace
@@ -43,13 +79,18 @@ func runUtility(ctx context.Context, command string, args []string, stdin io.Rea
 			continue
 		}
 		if !literal && arg == "--help" {
-			help := map[string]string{"cat": catHelp, "wc": wcHelp, "pwd": pwdHelp}[command]
+			help := map[string]string{"wc": wcHelp, "pwd": pwdHelp}[command]
 			_, err := io.WriteString(stdout, help)
 			return err
 		}
 		if literal || arg == "-" || !strings.HasPrefix(arg, "-") {
 			paths = append(paths, arg)
 			continue
+		}
+		if name, long := strings.CutPrefix(arg, "--"); long {
+			if flag, ok := aliases[command][name]; ok {
+				arg = "-" + string(flag)
+			}
 		}
 		for _, flag := range arg[1:] {
 			switch {
@@ -74,7 +115,16 @@ func runUtility(ctx context.Context, command string, args []string, stdin io.Rea
 		if len(paths) > 0 {
 			return &UsageError{Message: "pwd: unexpected operand"}
 		}
-		dir, err := pwd.Directory(ctx, dirOpts)
+		dir := runenv.Get(ctx).Dir
+		var err error
+		switch {
+		case runenv.Get(ctx).FS != nil:
+			dir = "/"
+		case dir == "":
+			dir, err = pwd.Directory(ctx, dirOpts)
+		case dirOpts.Physical:
+			dir, err = filepath.EvalSymlinks(dir)
+		}
 		if err != nil {
 			return fmt.Errorf("pwd: %w", err)
 		}
@@ -95,31 +145,15 @@ func runUtility(ctx context.Context, command string, args []string, stdin io.Rea
 			return errors.Join(append(errs, err)...)
 		}
 		var src io.Reader = stdin
-		var file *os.File
+		var file fs.File
 		if path != "-" {
 			var err error
-			file, err = os.Open(path)
+			file, err = runenv.Open(ctx, path)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", command, err))
 				continue
 			}
 			src = file
-		}
-		if command == "cat" {
-			// Distinguish output failures from input failures: a broken destination
-			// stops processing; a failed input must not skip later operands.
-			dst := &outputWriter{w: stdout}
-			_, err := text.Cat(ctx, dst, src)
-			if file != nil {
-				err = errors.Join(err, file.Close())
-			}
-			if err != nil {
-				errs = append(errs, fmt.Errorf("cat: %s: %w", path, err))
-			}
-			if dst.err != nil || ctx.Err() != nil {
-				return errors.Join(append(errs, ctx.Err())...)
-			}
-			continue
 		}
 		counts, err := text.Count(ctx, src)
 		if file != nil {

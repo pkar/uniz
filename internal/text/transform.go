@@ -16,21 +16,27 @@ import (
 // mapLines applies fn to each line without its newline. When keep is true the
 // result is written, followed by a newline only if the input line had one.
 func mapLines(ctx context.Context, dst io.Writer, src io.Reader, fn func(line string) (string, bool)) error {
+	return mapRecords(ctx, dst, src, '\n', fn)
+}
+
+func mapRecords(ctx context.Context, dst io.Writer, src io.Reader, term byte, fn func(line string) (string, bool)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	br := bufio.NewReaderSize(reader{ctx, src}, chunkSize)
 	bw := bufio.NewWriterSize(writer{ctx, dst}, chunkSize)
 	for {
-		line, err := br.ReadString('\n')
+		line, err := br.ReadString(term)
 		if len(line) > 0 {
-			body, newline := strings.CutSuffix(line, "\n")
+			body, terminated := strings.CutSuffix(line, string(term))
 			if out, keep := fn(body); keep {
-				if newline {
-					out += "\n"
-				}
 				if _, werr := bw.WriteString(out); werr != nil {
 					return werr
+				}
+				if terminated {
+					if werr := bw.WriteByte(term); werr != nil {
+						return werr
+					}
 				}
 			}
 		}
@@ -110,10 +116,12 @@ const (
 
 // CutOptions controls Cut. Delimiter must be one character; empty means tab.
 type CutOptions struct {
-	Unit          CutUnit
-	Ranges        []Range
-	Delimiter     string
-	OnlyDelimited bool // With CutFields, drop lines that contain no delimiter.
+	Unit           CutUnit
+	Ranges         []Range
+	Delimiter      string
+	OnlyDelimited  bool // With CutFields, drop lines that contain no delimiter.
+	Complement     bool // Select positions outside the union of Ranges.
+	ZeroTerminated bool // Use NUL instead of newline between records.
 }
 
 // Cut writes the selected bytes, characters, or fields of each line, in input
@@ -133,35 +141,41 @@ func Cut(ctx context.Context, dst io.Writer, src io.Reader, opts CutOptions) err
 	selected := func(i int) bool {
 		for _, r := range opts.Ranges {
 			if i >= r.Start && (r.End == 0 || i <= r.End) {
-				return true
+				return !opts.Complement
 			}
 		}
-		return false
+		return opts.Complement
 	}
-	pick := func(parts []string, sep string) string {
-		var kept []string
-		for i, p := range parts {
-			if selected(i + 1) {
-				kept = append(kept, p)
+	return mapRecords(ctx, dst, src, recordTerm(opts.ZeroTerminated), func(line string) (string, bool) {
+		var out strings.Builder
+		if opts.Unit == CutFields {
+			if !strings.Contains(line, delim) {
+				return line, !opts.OnlyDelimited
 			}
-		}
-		return strings.Join(kept, sep)
-	}
-	return mapLines(ctx, dst, src, func(line string) (string, bool) {
-		switch opts.Unit {
-		case CutBytes:
-			parts := make([]string, len(line))
-			for i := range line {
-				parts[i] = line[i : i+1]
+			i, first := 0, true
+			for field := range strings.SplitSeq(line, delim) {
+				i++
+				if selected(i) {
+					if !first {
+						out.WriteString(delim)
+					}
+					out.WriteString(field)
+					first = false
+				}
 			}
-			return pick(parts, ""), true
-		case CutChars:
-			return pick(units(line), ""), true
+			return out.String(), true
 		}
-		if !strings.Contains(line, delim) {
-			return line, !opts.OnlyDelimited
+		for i := 1; len(line) > 0; i++ {
+			size := 1
+			if opts.Unit == CutChars {
+				_, size = utf8.DecodeRuneInString(line)
+			}
+			if selected(i) {
+				out.WriteString(line[:size])
+			}
+			line = line[size:]
 		}
-		return pick(strings.Split(line, delim), delim), true
+		return out.String(), true
 	})
 }
 

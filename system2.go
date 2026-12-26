@@ -31,13 +31,13 @@ type DuOptions = fileops.DuOptions
 // DuEntry is one DiskUsage report.
 type DuEntry = fileops.DuEntry
 
-// DiskUsage totals the space under root without following symlinks, calling
-// report for each directory (and file with All), children first.
+// DiskUsage totals the space under root, calling report for each directory
+// (and file with All), children first. Dereference enables symlink traversal.
 func DiskUsage(ctx context.Context, root string, opts DuOptions, report func(DuEntry) error) (int64, error) {
 	return fileops.DiskUsage(ctx, root, opts, report)
 }
 
-// FSUsage describes a mounted filesystem's size and free space in bytes.
+// FSUsage describes a mounted filesystem's size, free space and inode counts.
 type FSUsage = sysinfo.FSUsage
 
 // DiskFree reports the filesystem holding path. Not supported on Windows.

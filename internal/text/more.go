@@ -220,19 +220,20 @@ func Fmt(ctx context.Context, dst io.Writer, src io.Reader, opts FmtOptions) err
 type CommOptions struct {
 	Suppress1, Suppress2, Suppress3 bool   // Hide lines only in A, only in B, in both.
 	Delimiter                       string // Column separator; default tab.
+	ZeroTerminated                  bool   // Separate records with NUL instead of newline.
 }
 
-func lineReader(ctx context.Context, r io.Reader) func() (string, bool, error) {
+func commReader(ctx context.Context, r io.Reader, term byte) func() (string, bool, error) {
 	br := bufio.NewReaderSize(reader{ctx, r}, chunkSize)
 	return func() (string, bool, error) {
-		line, err := br.ReadString('\n')
+		line, err := br.ReadString(term)
 		if err == io.EOF {
 			if line == "" {
 				return "", false, nil
 			}
 			err = nil
 		}
-		return strings.TrimSuffix(line, "\n"), err == nil, err
+		return strings.TrimSuffix(line, string(term)), err == nil, err
 	}
 }
 
@@ -251,7 +252,8 @@ func Comm(ctx context.Context, dst io.Writer, a, b io.Reader, opts CommOptions) 
 	if !opts.Suppress2 {
 		prefix3 += delim
 	}
-	nextA, nextB := lineReader(ctx, a), lineReader(ctx, b)
+	term := recordTerm(opts.ZeroTerminated)
+	nextA, nextB := commReader(ctx, a, term), commReader(ctx, b, term)
 	bw := bufio.NewWriter(writer{ctx, dst})
 	la, okA, err := nextA()
 	if err != nil {
@@ -281,7 +283,10 @@ func Comm(ctx context.Context, dst io.Writer, a, b io.Reader, opts CommOptions) 
 			return errors.Join(err, bw.Flush())
 		}
 		if show {
-			if _, err := bw.WriteString(out + "\n"); err != nil {
+			if _, err := bw.WriteString(out); err != nil {
+				return err
+			}
+			if err := bw.WriteByte(term); err != nil {
 				return err
 			}
 		}
@@ -462,18 +467,25 @@ func Join(ctx context.Context, dst io.Writer, a, b io.Reader, opts JoinOptions) 
 
 // ShuffleOptions controls Shuffle.
 type ShuffleOptions struct {
-	Count  int        // Output at most Count items; negative means all.
-	Repeat bool       // Pick with replacement; without a Count it runs until ctx ends or a write fails.
-	Rand   *rand.Rand // Random source; nil uses a randomly seeded generator.
+	Count          int        // Output at most Count items; negative means all.
+	Repeat         bool       // Pick with replacement; without a Count it runs until ctx ends or a write fails.
+	Rand           *rand.Rand // Random source; nil uses a randomly seeded generator.
+	ZeroTerminated bool       // Separate records with NUL instead of newline.
 }
 
-// Shuffle writes items in random order, one per line.
+// Shuffle writes items in random order with a newline or NUL terminator.
 func Shuffle(ctx context.Context, dst io.Writer, items []string, opts ShuffleOptions) error {
 	rng := opts.Rand
 	if rng == nil {
 		rng = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	}
 	bw := bufio.NewWriter(writer{ctx, dst})
+	write := func(s string) error {
+		if _, err := bw.WriteString(s); err != nil {
+			return err
+		}
+		return bw.WriteByte(recordTerm(opts.ZeroTerminated))
+	}
 	if opts.Repeat {
 		if len(items) == 0 {
 			if opts.Count > 0 {
@@ -482,7 +494,7 @@ func Shuffle(ctx context.Context, dst io.Writer, items []string, opts ShuffleOpt
 			return nil
 		}
 		for n := 0; opts.Count < 0 || n < opts.Count; n++ {
-			if _, err := bw.WriteString(items[rng.IntN(len(items))] + "\n"); err != nil {
+			if err := write(items[rng.IntN(len(items))]); err != nil {
 				return err
 			}
 		}
@@ -496,7 +508,7 @@ func Shuffle(ctx context.Context, dst io.Writer, items []string, opts ShuffleOpt
 	for i := 0; i < count; i++ {
 		j := i + rng.IntN(len(items)-i)
 		items[i], items[j] = items[j], items[i]
-		if _, err := bw.WriteString(items[i] + "\n"); err != nil {
+		if err := write(items[i]); err != nil {
 			return err
 		}
 	}

@@ -123,6 +123,14 @@ func parseFloat(s string) (float64, error) {
 	return v, nil
 }
 
+// shellQuote returns a single portable shell word. Keep simple values readable.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+:,./-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
 // Printf formats args like printf(1). The format is reused while arguments
 // remain; missing arguments are empty strings or zero. Invalid numbers print
 // as 0 and are reported in the returned error alongside the full output.
@@ -140,6 +148,35 @@ func Printf(format string, args []string) (string, error) {
 	}
 	for {
 		start := used
+		// An explicit position is relative to this reuse of the format.
+		position := func(j *int) int {
+			k := *j
+			for k < len(format) && format[k] >= '0' && format[k] <= '9' {
+				k++
+			}
+			if k == *j || k == len(format) || format[k] != '$' {
+				return 0
+			}
+			n, e := strconv.Atoi(format[*j:k])
+			*j = k + 1
+			if e != nil || n <= 0 {
+				errs = append(errs, errors.New("invalid argument position"))
+				return -1
+			}
+			return n
+		}
+		take := func(n int) string {
+			if n == 0 {
+				v, _ := next()
+				return v
+			}
+			if n < 0 || n > len(args)-start {
+				used = len(args)
+				return ""
+			}
+			used = max(used, start+n)
+			return args[start+n-1]
+		}
 		for i := 0; i < len(format); {
 			c := format[i]
 			if c == '\\' {
@@ -162,12 +199,15 @@ func Printf(format string, args []string) (string, error) {
 				continue
 			}
 			j := i + 1
+			index := position(&j)
+			flagStart := j
 			for j < len(format) && strings.IndexByte("-+ #0", format[j]) >= 0 {
 				j++
 			}
-			flags := format[i+1 : j]
+			flags := format[flagStart:j]
 			star := func() string {
-				arg, _ := next()
+				j++
+				arg := take(position(&j))
 				n, err := parseInt(arg)
 				if err != nil {
 					errs = append(errs, err)
@@ -176,7 +216,7 @@ func Printf(format string, args []string) (string, error) {
 			}
 			width := ""
 			if j < len(format) && format[j] == '*' {
-				width, j = star(), j+1
+				width = star()
 				if strings.HasPrefix(width, "-") {
 					flags, width = flags+"-", width[1:]
 				}
@@ -192,7 +232,7 @@ func Printf(format string, args []string) (string, error) {
 				hasPrecision = true
 				j++
 				if j < len(format) && format[j] == '*' {
-					precision, j = star(), j+1
+					precision = star()
 					if strings.HasPrefix(precision, "-") {
 						precision, hasPrecision = "", false
 					}
@@ -215,8 +255,13 @@ func Printf(format string, args []string) (string, error) {
 			if hasPrecision {
 				spec += "." + precision
 			}
-			arg, _ := next()
+			arg := take(index)
 			switch verb {
+			case 'q':
+				if hasPrecision {
+					return b.String(), errors.New("precision is unsupported with %q")
+				}
+				fmt.Fprintf(&b, spec+"s", shellQuote(arg))
 			case 'd', 'i':
 				n, err := parseInt(arg)
 				if err != nil {

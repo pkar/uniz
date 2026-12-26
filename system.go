@@ -37,9 +37,23 @@ func CompilePattern(patterns []string, opts PatternOptions) (*Matcher, error) {
 type GrepOptions = search.GrepOptions
 
 // Grep writes the lines of src selected by m and returns how many were
-// selected. Output lines always end with a newline.
+// selected, excluding context. BeforeContext and AfterContext add surrounding
+// lines in full-line mode. Overlapping groups are merged and disjoint groups
+// are separated by "--". Output records end in newline or NUL with ZeroTerminated.
 func Grep(ctx context.Context, dst io.Writer, src io.Reader, m *Matcher, opts GrepOptions) (int64, error) {
-	return search.Grep(ctx, dst, src, m, opts)
+	out := search.GrepOutput{Writer: dst}
+	return out.Grep(ctx, src, m, opts)
+}
+
+// Match contains a selected record number, text and byte ranges.
+type Match = search.Match
+
+// GrepMatches visits selected records without formatting or buffering all
+// matches. Returning an error from visit stops the search.
+func GrepMatches(ctx context.Context, src io.Reader, m *Matcher, opts GrepOptions, visit func(Match) error) (int64, error) {
+	out := search.GrepOutput{Writer: io.Discard, OnMatch: visit}
+	opts.Count = true
+	return out.Grep(ctx, src, m, opts)
 }
 
 // FindExpression is a compiled find expression.
@@ -52,9 +66,27 @@ func ParseFindExpression(args []string, now time.Time) (*FindExpression, error) 
 	return search.ParseExpression(args, now)
 }
 
-// FindPaths walks roots without following symlinks and returns the paths
-// that find would print for expression, in walk order. Errors for individual
-// paths are joined and returned with the paths found.
+// FindEntry describes a selected path, its metadata and depth.
+type FindEntry = search.Entry
+
+// FindEntries returns structured entries in walk order, including partial
+// results if an entry failed. Use -L in expression to follow symlinks.
+func FindEntries(ctx context.Context, roots []string, expression []string) ([]FindEntry, error) {
+	expr, err := search.ParseExpression(expression, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	var entries []FindEntry
+	err = expr.WalkEntries(ctx, roots, func(entry FindEntry) error {
+		entries = append(entries, entry)
+		return nil
+	})
+	return entries, err
+}
+
+// FindPaths returns selected paths in walk order. Use -L to follow
+// symlinks, or FindExpression.Write to obtain formatted -printf output.
+// Errors for individual paths are joined and returned with the paths found.
 func FindPaths(ctx context.Context, roots []string, expression []string) ([]string, error) {
 	expr, err := search.ParseExpression(expression, time.Now())
 	if err != nil {

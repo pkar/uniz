@@ -10,19 +10,21 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/pkar/uniz/internal/runenv"
 )
 
 // lookPath finds name like execvp, searching pathList (the PATH the child
 // will see) when name has no separator.
-func lookPath(name, pathList string) (string, error) {
+func lookPath(ctx context.Context, name, pathList string) (string, error) {
 	if strings.ContainsAny(name, `/`+string(filepath.Separator)) {
-		return exec.LookPath(name)
+		return exec.LookPath(runenv.Path(ctx, name))
 	}
 	for _, dir := range filepath.SplitList(pathList) {
 		if dir == "" {
 			dir = "."
 		}
-		if p, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+		if p, err := exec.LookPath(runenv.Path(ctx, filepath.Join(dir, name))); err == nil {
 			return p, nil
 		}
 	}
@@ -55,15 +57,19 @@ type process struct {
 func (p process) run(ctx context.Context, s stdio, command string) error {
 	env := p.env
 	if env == nil {
-		env = os.Environ()
+		env = runenv.Environ(ctx)
 	}
-	path, err := lookPath(p.argv[0], getenv(env, "PATH"))
+	if runenv.Get(ctx).FS != nil || runenv.Get(ctx).Allow != nil {
+		return runenv.ErrDenied
+	}
+	path, err := lookPath(ctx, p.argv[0], getenv(env, "PATH"))
 	if err != nil {
 		return &ExitError{Code: 127, Err: fmt.Errorf("%s: %w", command, err)}
 	}
 	cmd := exec.CommandContext(ctx, path, p.argv[1:]...)
 	cmd.Args[0] = p.argv[0]
 	cmd.Env = env
+	cmd.Dir = runenv.Get(ctx).Dir
 	cmd.Stdout, cmd.Stderr = s.out, s.err
 	if p.cancel != nil {
 		cmd.Cancel = func() error { return p.cancel(cmd) }

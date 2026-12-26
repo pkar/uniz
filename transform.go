@@ -120,7 +120,13 @@ func Checksum(ctx context.Context, alg HashAlgorithm, src io.Reader) (string, er
 	return digest.Sum(ctx, alg, src)
 }
 
-// ParseChecksumLine parses a "<hex>  <name>" line as written by sha256sum.
+// FormatChecksumLine formats an escaped GNU or BSD-tagged checksum line
+// without its final newline.
+func FormatChecksumLine(alg HashAlgorithm, sum, name string, tagged bool) string {
+	return digest.FormatLine(alg, sum, name, tagged, false)
+}
+
+// ParseChecksumLine parses an escaped GNU or BSD-tagged checksum line.
 func ParseChecksumLine(line string) (sum, name string, ok bool) { return digest.ParseLine(line) }
 
 // CRC returns the POSIX cksum checksum and byte count of src.

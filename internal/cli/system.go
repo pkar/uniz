@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pkar/uniz/internal/fileops"
+	"github.com/pkar/uniz/internal/runenv"
 	"github.com/pkar/uniz/internal/search"
 	"github.com/pkar/uniz/internal/sysinfo"
 )
@@ -42,31 +43,96 @@ func registerSystemTools() {
 	add("timeout", "run a program with a time limit", timeoutHelp, false, runTimeout)
 }
 
-const grepHelp = `Usage: uniz grep [-EFGHLRchilnoqrsvwxa] [-e PATTERN]... [-f FILE]... [-m NUM] [PATTERN] [--] [files...]
+const grepHelp = `Usage: uniz grep [options] [-e PATTERN]... [-f FILE]... [PATTERN] [--] [files...]
   -G  basic regular expressions (default)    -E  extended regular expressions
-  -F  fixed strings                          -e  add a pattern; -f  read patterns from FILE
+  -F  fixed strings                          -e  add a pattern
+  -f FILE  read patterns from FILE (- for stdin)
   -i  ignore case                            -v  select non-matching lines
   -w  match whole words                      -x  match whole lines
   -c  print a count per file                 -l / -L  list files with / without matches
   -n  print line numbers                     -o  print only the matching parts
   -H / -h  always / never print file names   -q  quiet; exit 0 on the first match
+  -z  NUL-delimited data                     -Z  NUL after file names
   -s  suppress messages about unreadable files
   -r, -R  search directories recursively (symlinks below operands are not followed)
   -m NUM  stop after NUM selected lines      -a  treat binary files as text
+  -A NUM / -B NUM  include NUM lines after / before each selected line
+  -C NUM  set both context sizes unless overridden by -A or -B
+  --include=GLOB / --exclude=GLOB  filter file names (last matching rule wins)
+  --exclude-dir=GLOB  skip matching directory names during recursion
+An initial --include skips unmatched files. Context applies to full-line
+output only. Disjoint groups are separated by -- and context prefixes use -.
 Exit status: 0 if a line is selected, 1 if none, 2 on an error (unless -q
 matched). Matching uses Go's RE2 engine with leftmost-longest semantics:
-back-references are not supported. Context options (-A, -B, -C) are not
-supported. Files with a NUL byte in the first 8 KiB print "Binary file NAME matches".
+back-references are not supported. Files with a NUL byte in the first
+8 KiB print "Binary file NAME matches".
 `
 
+// grepInclude matches basename globs in argument order. Directory exclusions
+// are independent of the include/exclude rules for files.
+func grepInclude(name string, dir bool, rules []longOption) bool {
+	include, first := true, true
+	for _, rule := range rules {
+		if dir != (rule.name == "exclude-dir") {
+			continue
+		}
+		if first {
+			include, first = rule.name != "include", false
+		}
+		if match, _ := filepath.Match(rule.value, name); match {
+			include = rule.name == "include"
+		}
+	}
+	return include
+}
+
 func runGrep(ctx context.Context, s stdio, args []string) error {
-	o, err := parseOptions("grep", args, "EFGHLRachilnoqrsvwxy", "efm")
+	o, err := parseOptionsWithLong("grep", args, "EFGHLRachilnoqrsvwxyzZ", "efmABC", map[string]bool{
+		"include": true, "exclude": true, "exclude-dir": true,
+	})
 	if err != nil {
 		return err
 	}
-	patterns := append([]string(nil), o.lists['e']...)
+	for _, rule := range o.long {
+		if _, err := filepath.Match(rule.value, ""); err != nil {
+			return usageErr("grep: invalid --%s glob %q", rule.name, rule.value)
+		}
+	}
+	gopts := search.GrepOptions{
+		ZeroTerminated: o.set['z'], NullFilename: o.set['Z'], Invert: o.set['v'], Count: o.set['c'], ListMatches: o.set['l'], ListMissing: o.set['L'],
+		LineNumbers: o.set['n'], OnlyMatching: o.set['o'], Quiet: o.set['q'], Binary: !o.set['a'],
+	}
+	if v, ok := o.values['m']; ok {
+		if gopts.MaxCount, err = strconv.ParseInt(v, 10, 64); err != nil || gopts.MaxCount < 0 {
+			return usageErr("grep: invalid max count %q", v)
+		}
+	}
+	// -C supplies defaults. Explicit -A and -B take precedence in any order.
+	for _, flag := range "CAB" {
+		for _, v := range o.lists[flag] {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return usageErr("grep: invalid context length %q", v)
+			}
+			if flag != 'B' {
+				gopts.AfterContext = n
+			}
+			if flag != 'A' {
+				gopts.BeforeContext = n
+			}
+		}
+	}
+	var patterns []string
+	for _, p := range o.lists['e'] {
+		patterns = append(patterns, strings.Split(p, "\n")...)
+	}
 	for _, name := range o.lists['f'] {
-		data, err := os.ReadFile(name)
+		var data []byte
+		if name == "-" {
+			data, err = io.ReadAll(s.in)
+		} else {
+			data, err = runenv.ReadFile(ctx, name)
+		}
 		if err != nil {
 			return &ExitError{Code: 2, Err: fmt.Errorf("grep: %w", err)}
 		}
@@ -101,27 +167,19 @@ func runGrep(ctx context.Context, s stdio, args []string) error {
 			operands = []string{"."}
 		}
 	}
-	gopts := search.GrepOptions{
-		Invert: o.set['v'], Count: o.set['c'], ListMatches: o.set['l'], ListMissing: o.set['L'],
-		LineNumbers: o.set['n'], OnlyMatching: o.set['o'], Quiet: o.set['q'], Binary: !o.set['a'],
-		WithName: (len(operands) > 1 || recursive) && !o.set['h'] || o.set['H'],
-	}
-	if v, ok := o.values['m']; ok {
-		if gopts.MaxCount, err = strconv.ParseInt(v, 10, 64); err != nil || gopts.MaxCount < 0 {
-			return usageErr("grep: invalid max count %q", v)
-		}
-		if gopts.MaxCount == 0 {
-			return &ExitError{Code: 1}
-		}
+	gopts.WithName = (len(operands) > 1 || recursive) && !o.set['h'] || o.set['H']
+	if o.set['m'] && gopts.MaxCount == 0 {
+		return &ExitError{Code: 1}
 	}
 	out := &outputWriter{w: s.out}
+	output := search.GrepOutput{Writer: out, Group: o.set['A'] || o.set['B'] || o.set['C']}
 	var errs []error
 	matched := false
 	errDone := errors.New("done")
 	searchOne := func(name string, r io.Reader) error {
 		opts := gopts
 		opts.Name = name
-		n, err := search.Grep(ctx, out, r, m, opts)
+		n, err := output.Grep(ctx, r, m, opts)
 		if n > 0 {
 			matched = true
 		}
@@ -137,7 +195,10 @@ func runGrep(ctx context.Context, s stdio, args []string) error {
 		return nil
 	}
 	searchFile := func(path, display string) error {
-		f, err := os.Open(path)
+		if !grepInclude(filepath.Base(path), false, o.long) {
+			return nil
+		}
+		f, err := runenv.Open(ctx, path)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("grep: %w", err))
 			return nil
@@ -147,13 +208,16 @@ func runGrep(ctx context.Context, s stdio, args []string) error {
 	}
 	var runErr error
 	for _, op := range operands {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if op == "-" {
 			if runErr = searchOne("(standard input)", s.in); runErr != nil {
 				break
 			}
 			continue
 		}
-		info, err := os.Stat(op)
+		info, err := runenv.Stat(ctx, op)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("grep: %w", err))
 			continue
@@ -168,13 +232,16 @@ func runGrep(ctx context.Context, s stdio, args []string) error {
 			errs = append(errs, fmt.Errorf("grep: %s: %w", op, fileops.ErrIsDirectory))
 			continue
 		}
-		runErr = filepath.WalkDir(op, func(p string, d fs.DirEntry, err error) error {
+		runErr = runenv.WalkDir(ctx, op, func(p string, d fs.DirEntry, err error) error {
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("grep: %w", err))
 				return nil
+			}
+			if d.IsDir() && !grepInclude(d.Name(), true, o.long) {
+				return filepath.SkipDir
 			}
 			if !d.Type().IsRegular() {
 				return nil
@@ -193,7 +260,7 @@ func runGrep(ctx context.Context, s stdio, args []string) error {
 	case runErr == errDone:
 		return nil
 	case runErr != nil:
-		return errors.Join(append(errs, runErr)...)
+		return &ExitError{Code: 2, Err: errors.Join(append(errs, runErr)...)}
 	case len(errs) > 0 && !(o.set['q'] && matched):
 		if o.set['s'] {
 			return &ExitError{Code: 2}
@@ -205,13 +272,17 @@ func runGrep(ctx context.Context, s stdio, args []string) error {
 	return &ExitError{Code: 1}
 }
 
-const findHelp = `Usage: uniz find [paths...] [expression]
-Walk each path (default ".") in name order without following symlinks and
-print entries that match the expression.
+const findHelp = `Usage: uniz find [-L|-P] [paths...] [expression]
+Walk each path (default ".") in name order. -L follows symbolic links,
+detecting directory cycles. -P (default) examines the links themselves.
   Tests:   -name PAT, -iname PAT, -path PAT, -ipath PAT (shell globs),
            -type [fdlpscb] (comma lists allowed), -size [+-]N[cbkMG],
            -mtime [+-]DAYS, -mmin [+-]MINUTES, -newer FILE, -empty, -true, -false
-  Actions: -print, -print0, -prune, -quit
+           -regex RE, -iregex RE (Go syntax, whole path), -user NAME, -group NAME,
+           -perm MODE (exact), -perm -MODE (all bits), -perm /MODE (any bit)
+  Actions: -print, -print0, -prune, -quit, -printf FORMAT (no automatic newline)
+           %p path, %P relative, %H root, %f name, %h parent, %d depth, %s bytes,
+           %y type, %l target, %m/%M mode, %u/%U %g/%G names/IDs, %i %n %b %T@
   Options: -maxdepth N, -mindepth N
   Logic:   ( EXPR ), ! EXPR, -not, EXPR [-a] EXPR, EXPR -o EXPR
 Without an action, matching entries are printed. -exec and -delete are not
@@ -219,6 +290,13 @@ supported; pipe -print0 to "uniz xargs -0" instead.
 `
 
 func runFind(ctx context.Context, s stdio, args []string) error {
+	var links string
+	for len(args) > 0 && (args[0] == "-L" || args[0] == "-P") {
+		links, args = args[0], args[1:]
+	}
+	if len(args) > 0 && args[0] == "--" {
+		args = args[1:]
+	}
 	i := 0
 	for i < len(args) && !strings.HasPrefix(args[i], "-") && args[i] != "(" && args[i] != "!" && args[i] != ")" {
 		i++
@@ -227,17 +305,15 @@ func runFind(ctx context.Context, s stdio, args []string) error {
 	if len(roots) == 0 {
 		roots = []string{"."}
 	}
-	expr, err := search.ParseExpression(exprArgs, time.Now())
+	if links != "" {
+		exprArgs = append([]string{links}, exprArgs...)
+	}
+	expr, err := search.ParseExpressionContext(ctx, exprArgs, time.Now())
 	if err != nil {
 		return usageErr("find: %v", err)
 	}
 	out := bufio.NewWriter(&outputWriter{w: s.out})
-	err = expr.Walk(ctx, roots, func(path string, term byte) error {
-		if _, err := out.WriteString(path); err != nil {
-			return err
-		}
-		return out.WriteByte(term)
-	})
+	err = expr.Write(ctx, roots, out)
 	if ferr := out.Flush(); ferr != nil {
 		return errors.Join(err, ferr)
 	}
@@ -247,46 +323,14 @@ func runFind(ctx context.Context, s stdio, args []string) error {
 	return nil
 }
 
-const chmodHelp = `Usage: uniz chmod [-R] MODE[,MODE]... [--] files...
-  -R  change directories and their contents; symlinks inside are skipped
-MODE is octal (644, 4755) or symbolic: [ugoa]*([-+=]([rwxXst]*|[ugo]))+,
-for example u+x, go-w, a=rX, g=u. Without u/g/o/a the change applies to all
-classes and the umask is not consulted. Symlink operands are followed.
+const chmodHelp = `Usage: uniz chmod [-Rvc] (MODE[,MODE]... | --reference=FILE) [--] files...
+  -R, --recursive  also change entries below directories, skipping symlinks
+  -v, --verbose    print all successful operations
+  -c, --changes    print only changes
+MODE is octal (644, 4755) or symbolic, e.g. u+x, go-w, a=rX, g=u.
+Without u/g/o/a the change applies to all classes, ignoring the umask.
+Symlink operands are followed.
 `
-
-func runChmod(ctx context.Context, _ stdio, args []string) error {
-	var change fileops.ModeChange
-	var files []string
-	recursive, literal := false, false
-	for _, a := range args {
-		option := !literal && strings.HasPrefix(a, "-") && a != "-"
-		switch {
-		case option && a == "--":
-			literal = true
-		case option && a == "-R":
-			recursive = true
-		case change == nil: // the mode may itself start with '-', as in chmod -w file
-			c, err := fileops.ParseMode(a)
-			if err != nil && option {
-				return usageErr("chmod: unknown option %q", a)
-			}
-			if err != nil {
-				return usageErr("chmod: %v", err)
-			}
-			change = c
-		case option:
-			return usageErr("chmod: unknown option %q", a)
-		default:
-			files = append(files, a)
-		}
-	}
-	if change == nil || len(files) == 0 {
-		return usageErr("chmod: missing operand")
-	}
-	return forEach(ctx, "chmod", files, func(p string) error {
-		return fileops.Chmod(ctx, p, change, fileops.ChmodOptions{Recursive: recursive})
-	})
-}
 
 const mktempHelp = `Usage: uniz mktemp [-d] [-p DIR | -t] [TEMPLATE]
   -d      create a directory (mode 0700) instead of a file (mode 0600)
@@ -297,7 +341,7 @@ the temporary directory). Without -p or -t, a given TEMPLATE is relative to
 the current directory. Prints the created path. -u is not supported.
 `
 
-func runMktemp(_ context.Context, s stdio, args []string) error {
+func runMktemp(ctx context.Context, s stdio, args []string) error {
 	o, err := parseOptions("mktemp", args, "dt", "p")
 	if err != nil {
 		return err
@@ -305,18 +349,27 @@ func runMktemp(_ context.Context, s stdio, args []string) error {
 	if len(o.operands) > 1 {
 		return usageErr("mktemp: too many templates")
 	}
-	template, dir := "tmp.XXXXXXXXXX", os.TempDir()
+	tmp, _ := runenv.Lookup(ctx, "TMPDIR")
+	if tmp == "" {
+		tmp = os.TempDir()
+	}
+	template, dir := "tmp.XXXXXXXXXX", tmp
 	if len(o.operands) == 1 {
 		template, dir = o.operands[0], ""
 	}
 	if o.set['t'] {
-		dir = os.TempDir()
+		dir = tmp
 	}
 	if v, ok := o.values['p']; ok {
 		dir = v
 	}
 	if dir != "" && len(o.operands) == 1 && strings.ContainsAny(template, `/`+string(filepath.Separator)) {
 		return usageErr("mktemp: template %q must not contain a directory with -p or -t", template)
+	}
+	if dir == "" {
+		template = runenv.Path(ctx, template)
+	} else {
+		dir = runenv.Path(ctx, dir)
 	}
 	path, err := fileops.MakeTemp(dir, template, o.set['d'])
 	if err != nil {
@@ -352,7 +405,7 @@ func runTruncate(ctx context.Context, _ stdio, args []string) error {
 		return usageErr("truncate: missing file operand")
 	}
 	return forEach(ctx, "truncate", o.operands, func(p string) error {
-		return fileops.Truncate(ctx, p, change, fileops.TruncateOptions{NoCreate: o.set['c']})
+		return fileops.Truncate(ctx, runenv.Path(ctx, p), change, fileops.TruncateOptions{NoCreate: o.set['c']})
 	})
 }
 
@@ -372,18 +425,18 @@ func runLink(ctx context.Context, _ stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := fileops.Link(ctx, ops[0], ops[1], fileops.LinkOptions{}); err != nil {
+	if err := fileops.Link(ctx, runenv.Path(ctx, ops[0]), runenv.Path(ctx, ops[1]), fileops.LinkOptions{}); err != nil {
 		return fmt.Errorf("link: %w", err)
 	}
 	return nil
 }
 
-func runUnlink(_ context.Context, _ stdio, args []string) error {
+func runUnlink(ctx context.Context, _ stdio, args []string) error {
 	ops, err := exactOperands("unlink", args, 1)
 	if err != nil {
 		return err
 	}
-	if err := fileops.Unlink(ops[0]); err != nil {
+	if err := fileops.Unlink(runenv.Path(ctx, ops[0])); err != nil {
 		return fmt.Errorf("unlink: %w", err)
 	}
 	return nil
@@ -569,7 +622,7 @@ Exit status is the program's, 127 if it is not found, 126 if it cannot run.
 `
 
 func runEnv(ctx context.Context, s stdio, args []string) error {
-	env := os.Environ()
+	env := runenv.Environ(ctx)
 	i := 0
 	for ; i < len(args); i++ {
 		a := args[i]
@@ -629,218 +682,36 @@ func runEnv(ctx context.Context, s stdio, args []string) error {
 	return process{argv: args[i:], env: env, stdin: s.in}.run(ctx, s, "env")
 }
 
-const xargsHelp = `Usage: uniz xargs [-0rt] [-n MAX] [-I REPLACE] [--] [program [initial-args...]]
-  -0          input items are separated by NUL bytes; no quote processing
-  -n MAX      use at most MAX items per command
-  -I REPLACE  run once per input line, replacing REPLACE in initial-args
-  -r          do not run the program if the input is empty
-  -t          print each command to stderr before running it
-Items are separated by blanks and newlines; single quotes, double quotes, and
-backslashes escape them. The default program is uniz's built-in echo.
-Commands are limited to about 128 KiB of arguments. Programs get the null
-device as stdin. Exit status: 123 if any command exits 1-125, 124 if one
-exits 255 (xargs stops), 125 if one is killed by a signal, 126/127 if the
-program cannot run or is not found.
+const xargsHelp = `Usage: uniz xargs [-0rt] [-n ITEMS] [-L LINES] [-P JOBS] [-s BYTES] [-I REPLACE] [--] [program [initial-args...]]
+  -0, --null             NUL-separated items with no quote processing
+  -n, --max-args ITEMS   maximum items per command
+  -L, --max-lines LINES  maximum nonblank input lines per command
+  -P, --max-procs JOBS   concurrent jobs (default 1, 0 uses GOMAXPROCS)
+  -s, --max-chars BYTES  argument byte limit including program and NULs (default 128 KiB)
+  -I, --replace TEXT     replace TEXT in the command once per nonblank input line
+  -r, --no-run-if-empty  skip execution on empty input
+  -t, --verbose          print each command to stderr before running it
+Items are separated by blanks and newlines. Quotes and backslashes escape
+them. The default command is built-in echo. Programs receive null stdin.
+Status 123 indicates one or more nonzero exits, 124 an exit of 255, 125 a
+signal, 126 a launch failure and 127 a missing command.
 `
 
-func runXargs(ctx context.Context, s stdio, args []string) error {
-	nul, noEmpty, trace := false, false, false
-	maxArgs, replace := 0, ""
-	i := 0
-	for ; i < len(args) && strings.HasPrefix(args[i], "-") && args[i] != "-"; i++ {
-		a := args[i]
-		if a == "--" {
-			i++
-			break
-		}
-		value := func(flag string) (string, error) {
-			if v := strings.TrimPrefix(a, flag); v != "" {
-				return v, nil
-			}
-			if i+1 >= len(args) {
-				return "", usageErr("xargs: option %s requires a value", flag)
-			}
-			i++
-			return args[i], nil
-		}
-		switch {
-		case strings.HasPrefix(a, "-n"):
-			v, err := value("-n")
-			if err != nil {
-				return err
-			}
-			if maxArgs, err = strconv.Atoi(v); err != nil || maxArgs < 1 {
-				return usageErr("xargs: invalid number %q for -n", v)
-			}
-		case strings.HasPrefix(a, "-I"):
-			v, err := value("-I")
-			if err != nil {
-				return err
-			}
-			replace = v
-		default:
-			for _, f := range a[1:] {
-				switch f {
-				case '0':
-					nul = true
-				case 'r':
-					noEmpty = true
-				case 't':
-					trace = true
-				default:
-					return usageErr("xargs: unknown option %q", a)
-				}
-			}
-		}
-	}
-	program := args[i:]
-	if len(program) == 0 {
-		program = []string{"echo"}
-	}
-	builtinEcho := i == len(args)
-	items, err := xargsItems(s.in, nul, replace != "")
-	if err != nil {
-		return fmt.Errorf("xargs: %w", err)
-	}
-	var batches [][]string
-	switch {
-	case replace != "":
-		for _, item := range items {
-			argv := make([]string, len(program))
-			for j, a := range program {
-				argv[j] = strings.ReplaceAll(a, replace, item)
-			}
-			batches = append(batches, argv)
-		}
-	case len(items) == 0:
-		if !noEmpty {
-			batches = append(batches, program)
-		}
-	default:
-		const limit = 128 * 1024
-		base := 0
-		for _, a := range program {
-			base += len(a) + 1
-		}
-		var cur []string
-		size := base
-		for _, item := range items {
-			if len(cur) > 0 && (maxArgs > 0 && len(cur) >= maxArgs || size+len(item)+1 > limit) {
-				batches = append(batches, append(append([]string(nil), program...), cur...))
-				cur, size = nil, base
-			}
-			cur = append(cur, item)
-			size += len(item) + 1
-		}
-		batches = append(batches, append(append([]string(nil), program...), cur...))
-	}
-	status := 0
-	for _, argv := range batches {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if trace {
-			fmt.Fprintln(s.err, strings.Join(argv, " "))
-		}
-		var err error
-		if builtinEcho {
-			err = runEcho(ctx, s, argv[1:])
-		} else {
-			err = process{argv: argv}.run(ctx, s, "xargs")
-		}
-		var exit *ExitError
-		switch {
-		case err == nil:
-		case errors.As(err, &exit) && exit.Err == nil:
-			switch {
-			case exit.Code == 255:
-				return &ExitError{Code: 124, Err: fmt.Errorf("xargs: %s: exited with status 255; aborting", argv[0])}
-			case exit.Code > 128:
-				return &ExitError{Code: 125, Err: fmt.Errorf("xargs: %s: terminated by signal %d", argv[0], exit.Code-128)}
-			default:
-				status = 123
-			}
-		default:
-			return err
-		}
-	}
-	if status != 0 {
-		return &ExitError{Code: status}
-	}
-	return nil
-}
-
-// xargsItems splits input into items: NUL-separated, one per line (-I), or
-// blank-separated with quotes and backslash escapes.
-func xargsItems(r io.Reader, nul, lines bool) ([]string, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	in := string(data)
-	switch {
-	case nul:
-		items := strings.Split(in, "\x00")
-		if items[len(items)-1] == "" {
-			items = items[:len(items)-1]
-		}
-		return items, nil
-	case lines:
-		var items []string
-		for _, line := range strings.Split(in, "\n") {
-			if line = strings.TrimLeft(line, " \t"); line != "" {
-				items = append(items, line)
-			}
-		}
-		return items, nil
-	}
-	var items []string
-	var b strings.Builder
-	inItem := false
-	for i := 0; i < len(in); i++ {
-		c := in[i]
-		switch {
-		case c == ' ' || c == '\t' || c == '\n':
-			if inItem {
-				items, inItem = append(items, b.String()), false
-				b.Reset()
-			}
-		case c == '\\':
-			if i+1 < len(in) {
-				i++
-				b.WriteByte(in[i])
-			}
-			inItem = true
-		case c == '\'' || c == '"':
-			end := strings.IndexByte(in[i+1:], c)
-			if end < 0 || strings.Contains(in[i+1:i+1+end], "\n") {
-				return nil, fmt.Errorf("unmatched %s quote", map[byte]string{'\'': "single", '"': "double"}[c])
-			}
-			b.WriteString(in[i+1 : i+1+end])
-			i += end + 1
-			inItem = true
-		default:
-			b.WriteByte(c)
-			inItem = true
-		}
-	}
-	if inItem {
-		items = append(items, b.String())
-	}
-	return items, nil
-}
-
-const timeoutHelp = `Usage: uniz timeout [-k KILL_AFTER] DURATION program [args...]
-Run program and send it SIGTERM if it is still running after DURATION
+const timeoutHelp = `Usage: uniz timeout [-s SIGNAL] [-k KILL_AFTER] [--preserve-status] DURATION program [args...]
+Run program and send a signal if it is still running after DURATION
 (seconds, or with an s, m, h, or d suffix; 0 disables the limit).
-  -k KILL_AFTER  also send SIGKILL if it is still running this long after SIGTERM
+  -s, --signal SIGNAL   signal name or number (default TERM)
+  -k, --kill-after SEC  also send SIGKILL after this grace period
+  --preserve-status  return the program's status even after a timeout
 Exit status: 124 if the time limit was reached, otherwise the program's
 status (126/127 if it cannot run or is not found). On Windows the program
-is killed immediately. -s (other signals) is not supported.
+is killed immediately.
 `
 
 func runTimeout(ctx context.Context, s stdio, args []string) error {
 	var killAfter time.Duration
+	sig := syscall.SIGTERM
+	preserve := false
 	i := 0
 	for ; i < len(args) && strings.HasPrefix(args[i], "-") && len(args[i]) > 1; i++ {
 		a := args[i]
@@ -848,16 +719,43 @@ func runTimeout(ctx context.Context, s stdio, args []string) error {
 			i++
 			break
 		}
-		if !strings.HasPrefix(a, "-k") {
+		if a == "--preserve-status" {
+			preserve = true
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			name, value, attached := strings.Cut(a, "=")
+			switch name {
+			case "--signal":
+				a = "-s"
+			case "--kill-after":
+				a = "-k"
+			default:
+				return usageErr("timeout: unknown option %q", a)
+			}
+			if attached && value == "" {
+				return usageErr("timeout: %s requires a value", name)
+			}
+			a += value
+		}
+		if !strings.HasPrefix(a, "-k") && !strings.HasPrefix(a, "-s") {
 			return usageErr("timeout: unknown option %q", a)
 		}
-		v := strings.TrimPrefix(a, "-k")
+		v := a[2:]
 		if v == "" {
 			if i+1 >= len(args) {
-				return usageErr("timeout: option -k requires a value")
+				return usageErr("timeout: option %s requires a value", a)
 			}
 			i++
 			v = args[i]
+		}
+		if a[1] == 's' {
+			n, err := sysinfo.SignalNumber(v)
+			if err != nil {
+				return usageErr("timeout: %v", err)
+			}
+			sig = syscall.Signal(n)
+			continue
 		}
 		d, err := parseInterval("timeout", v)
 		if err != nil {
@@ -884,10 +782,10 @@ func runTimeout(ctx context.Context, s stdio, args []string) error {
 		if ctx.Err() != nil { // the caller canceled: kill outright
 			return cmd.Process.Kill()
 		}
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		if err := cmd.Process.Signal(sig); err != nil {
 			return cmd.Process.Kill()
 		}
-		// A program that ignores SIGTERM is still killed if the caller
+		// A program that ignores the signal is still killed if the caller
 		// cancels later. Wait observes this function's result, so stopKill
 		// is safely visible after run returns.
 		stopKill = context.AfterFunc(ctx, func() { cmd.Process.Kill() })
@@ -896,10 +794,34 @@ func runTimeout(ctx context.Context, s stdio, args []string) error {
 	if killAfter > 0 {
 		p.delay = func(cmd *exec.Cmd) { cmd.WaitDelay = killAfter }
 	}
+	var state *os.ProcessState
+	p.done = func(cmd *exec.Cmd) { state = cmd.ProcessState }
 	err = p.run(runCtx, s, "timeout")
 	stopKill()
 	if ctx.Err() == nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		if preserve && state != nil {
+			code := state.ExitCode()
+			if sig, ok := childSignal(state); ok {
+				code = 128 + sig
+			}
+			if code == 0 {
+				return nil
+			}
+			return &ExitError{Code: code}
+		}
 		return &ExitError{Code: 124}
 	}
 	return err
+}
+
+func childSignal(state *os.ProcessState) (int, bool) {
+	if state != nil {
+		if st, ok := state.Sys().(interface {
+			Signaled() bool
+			Signal() syscall.Signal
+		}); ok && st.Signaled() {
+			return int(st.Signal()), true
+		}
+	}
+	return 0, false
 }

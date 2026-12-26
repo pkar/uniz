@@ -139,7 +139,7 @@ func TestUtilityCommands(t *testing.T) {
 		{"cat literal", []string{"cat", "--", "-file"}, "", "dash", 0},
 		{"cat missing", []string{"cat", "missing", "a"}, "", "one two\n", 1},
 		{"cat directory", []string{"cat", ".", "a"}, "", "one two\n", 1},
-		{"cat bad flag", []string{"cat", "-n"}, "", "", 2},
+		{"cat bad flag", []string{"cat", "-z"}, "", "", 2},
 		{"wc default", []string{"wc"}, "one two\n", "1 2 8\n", 0},
 		{"wc all", []string{"wc", "-lwcm", "b"}, "", "1 1 3 2 b\n", 0},
 		{"wc order", []string{"wc", "-mc", "b"}, "", "3 2 b\n", 0},

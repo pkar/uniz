@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"math"
 	"os"
 	"os/user"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +18,7 @@ import (
 	"github.com/pkar/uniz/internal/fileops"
 	"github.com/pkar/uniz/internal/format"
 	"github.com/pkar/uniz/internal/pathutil"
+	"github.com/pkar/uniz/internal/runenv"
 	"github.com/pkar/uniz/internal/text"
 )
 
@@ -39,9 +40,10 @@ func (e *ExitError) Error() string {
 func (e *ExitError) Unwrap() error { return e.Err }
 
 type stdio struct {
-	in  io.Reader
-	out io.Writer
-	err io.Writer // diagnostics from child processes only
+	in      io.Reader
+	out     io.Writer
+	err     io.Writer // child diagnostics, traces and timings
+	version string
 }
 
 type command struct {
@@ -62,7 +64,7 @@ func init() {
 	}
 	registry = map[string]command{
 		"basename": {"strip directory and suffix from a path", basenameHelp, false, pathCommand("basename")},
-		"cat":      {"concatenate files or stdin", catHelp, false, utility("cat")},
+		"cat":      {"concatenate files or stdin", catHelp, false, runCat},
 		"cp":       {"copy files and directories", cpHelp, false, runCp},
 		"dirname":  {"print the directory part of paths", dirnameHelp, false, pathCommand("dirname")},
 		"echo":     {"print arguments", echoHelp, true, runEcho},
@@ -71,7 +73,7 @@ func init() {
 		"hostname": {"print the host name", hostnameHelp, false, runHostname},
 		"ln":       {"create hard or symbolic links", lnHelp, false, runLn},
 		"ls":       {"list directory contents", lsHelp, false, runLs},
-		"mkdir":    {"create directories", mkdirHelp, false, pathCommand("mkdir")},
+		"mkdir":    {"create directories", mkdirHelp, false, runMkdir},
 		"mv":       {"move or rename files", mvHelp, false, runMv},
 		"printenv": {"print environment variables", printenvHelp, false, runPrintenv},
 		"pwd":      {"print the working directory", pwdHelp, false, utility("pwd")},
@@ -79,7 +81,7 @@ func init() {
 		"realpath": {"print resolved absolute paths", realpathHelp, false, runRealpath},
 		"rm":       {"remove files and directories", rmHelp, false, runRm},
 		"rmdir":    {"remove empty directories", rmdirHelp, false, runRmdir},
-		"seq":      {"print a sequence of integers", seqHelp, false, runSeq},
+		"seq":      {"print a sequence of numbers", seqHelp, false, runSeq},
 		"sleep":    {"wait for a duration", sleepHelp, false, runSleep},
 		"sort":     {"sort lines", sortHelp, false, runSort},
 		"tail":     {"print the last lines or bytes", tailHelp, false, runSlice("tail")},
@@ -95,6 +97,9 @@ func init() {
 	registerSystemTools()
 	registerMoreText()
 	registerMoreSystem()
+	registerArchives()
+	registerExtras()
+	registerInspect()
 }
 
 func mainHelp() string {
@@ -128,13 +133,26 @@ type options struct {
 	set      map[rune]bool
 	values   map[rune]string   // last value of each value flag
 	lists    map[rune][]string // every value of each value flag, in order
+	long     []longOption      // preserve order for e.g. grep --include/--exclude
 	operands []string
+}
+
+type longOption struct{ name, value string }
+
+func (o options) hasLong(name string) bool {
+	return slices.ContainsFunc(o.long, func(opt longOption) bool { return opt.name == name })
 }
 
 // parseOptions parses combinable short options anywhere before "--".
 // valueFlags take the rest of the argument or the next argument. A lone "-"
-// is an operand. Long options other than --help are rejected.
+// is an operand. Named aliases use the same validation as short options.
 func parseOptions(command string, args []string, boolFlags, valueFlags string) (options, error) {
+	return parseOptionsWithLong(command, args, boolFlags, valueFlags, nil)
+}
+
+// parseOptionsWithLong also accepts the named long options. A true entry
+// requires a value, supplied as --name=value or --name value.
+func parseOptionsWithLong(command string, args []string, boolFlags, valueFlags string, long map[string]bool) (options, error) {
 	o := options{set: map[rune]bool{}, values: map[rune]string{}, lists: map[rune][]string{}}
 	literal := false
 	for i := 0; i < len(args); i++ {
@@ -147,10 +165,53 @@ func parseOptions(command string, args []string, boolFlags, valueFlags string) (
 			literal = true
 			continue
 		}
-		flags := []rune(arg[1:])
+		if strings.HasPrefix(arg, "--") {
+			name, value, attached := strings.Cut(arg[2:], "=")
+			flag, alias := aliases[command][name]
+			takesValue, ok := long[name]
+			if alias {
+				takesValue = strings.ContainsRune(valueFlags, flag)
+				ok = takesValue || strings.ContainsRune(boolFlags, flag)
+			}
+			if !ok {
+				return o, usageErr("%s: unknown option %q", command, arg)
+			}
+			if !takesValue && attached {
+				return o, usageErr("%s: option --%s takes no value", command, name)
+			}
+			if takesValue && !attached {
+				i++
+				if i == len(args) {
+					return o, usageErr("%s: option --%s requires a value", command, name)
+				}
+				value = args[i]
+			}
+			if alias {
+				o.set[flag] = true
+				if takesValue {
+					o.values[flag] = value
+					o.lists[flag] = append(o.lists[flag], value)
+				}
+			} else {
+				o.long = append(o.long, longOption{name, value})
+			}
+			continue
+		}
+		flags := arg[1:]
+		// Recognize the historical -N shorthand only in option position.
+		// A negative count after -n, -c or a long alias is already consumed.
+		if strings.Trim(flags, "0123456789") == "" {
+			switch command {
+			case "head", "tail", "strings":
+				flags = "n" + flags
+			case "fmt", "fold":
+				flags = "w" + flags
+			}
+		}
 		for j, f := range flags {
 			if strings.ContainsRune(valueFlags, f) {
-				value := string(flags[j+1:])
+				// Short options are ASCII. Keep attached file names byte-exact.
+				value := flags[j+1:]
 				if value == "" {
 					if i+1 >= len(args) {
 						return o, usageErr("%s: option -%c requires a value", command, f)
@@ -188,10 +249,10 @@ func eachInput(ctx context.Context, command string, paths []string, stdin io.Rea
 			return errors.Join(append(errs, err)...)
 		}
 		var r io.Reader = stdin
-		var f *os.File
+		var f fs.File
 		if path != "-" {
 			var err error
-			if f, err = os.Open(path); err != nil {
+			if f, err = runenv.Open(ctx, path); err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", command, err))
 				continue
 			}
@@ -277,60 +338,75 @@ func runYes(ctx context.Context, s stdio, args []string) error {
 	return text.Yes(ctx, s.out, line)
 }
 
-const headHelp = `Usage: uniz head [-n lines | -c bytes] [--] [files...]
+const headHelp = `Usage: uniz head [-z] [-n lines | -c bytes] [--] [files...]
   -n N  print the first N lines (default 10); -N is shorthand
   -c N  print the first N bytes
+  -z    separate records with NUL instead of newline
+Use -n -N or -c -N to omit the last N lines or bytes of each input.
 No files or '-' reads stdin. Multiple files get "==> name <==" headers.
-Negative counts (all but the last N) are not supported.
 `
-const tailHelp = `Usage: uniz tail [-n lines | -c bytes] [--] [files...]
+const tailHelp = `Usage: uniz tail [-z] [-f|-F] [-s seconds] [-n lines | -c bytes] [--] [files...]
   -n N   print the last N lines (default 10); -N is shorthand
   -n +N  print starting at line N
   -c N   print the last N bytes; -c +N starts at byte N
+  -z     separate records with NUL instead of newline
+  -f     follow open regular files, restarting when truncated
+  -F     follow file names, retrying missing names and reopening after rotation
+  -s N   follow polling interval in seconds (default 1, fractions allowed)
 No files or '-' reads stdin. Multiple files get "==> name <==" headers.
-Following (-f) is not supported. Input is read to the end.
+Follow requires named regular files. Stdin alone is read through EOF.
 `
 
 func runSlice(command string) func(context.Context, stdio, []string) error {
 	return func(ctx context.Context, s stdio, args []string) error {
-		args = slices.Clone(args)
-		for i, a := range args {
-			if a == "--" {
-				break
-			}
-			afterValueFlag := i > 0 && (args[i-1] == "-n" || args[i-1] == "-c")
-			if !afterValueFlag && len(a) > 1 && a[0] == '-' && strings.Trim(a[1:], "0123456789") == "" {
-				args[i] = "-n" + a[1:]
-			}
+		flags, values := "z", "nc"
+		if command == "tail" {
+			flags, values = "zfF", "ncs"
 		}
-		o, err := parseOptions(command, args, "", "nc")
+		o, err := parseOptions(command, args, flags, values)
 		if err != nil {
 			return err
 		}
 		if o.set['n'] && o.set['c'] {
 			return usageErr("%s: -n and -c cannot be combined", command)
 		}
-		opts := text.SliceOptions{Count: 10}
+		opts := text.SliceOptions{Count: 10, ZeroTerminated: o.set['z']}
 		if value, ok := o.values['n']; ok || o.set['c'] {
 			if !ok {
 				value, opts.Bytes = o.values['c'], true
 			}
 			v := value
-			if command == "tail" {
-				if strings.HasPrefix(v, "+") {
-					opts.FromStart, v = true, v[1:]
-				} else {
-					v = strings.TrimPrefix(v, "-")
-				}
+			if strings.HasPrefix(v, "+") {
+				opts.FromStart, v = command == "tail", v[1:]
+			} else if strings.HasPrefix(v, "-") {
+				opts.ExcludeLast, v = command == "head", v[1:]
 			}
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil || n < 0 {
+			n, err := strconv.ParseUint(v, 10, 63)
+			if err != nil {
 				return usageErr("%s: invalid count %q", command, value)
 			}
-			opts.Count = n
+			opts.Count = int64(n)
 		}
 		paths := inputPaths(o.operands)
 		out := &outputWriter{w: s.out}
+		var poll time.Duration
+		if o.set['s'] {
+			poll, err = parseInterval(command, o.values['s'])
+			if err != nil || poll <= 0 {
+				return usageErr("tail: invalid polling interval %q", o.values['s'])
+			}
+		}
+		if o.set['f'] || o.set['F'] {
+			if runenv.Get(ctx).FS != nil {
+				return runenv.ErrRestricted
+			}
+			if !slices.Contains(paths, "-") {
+				return text.FollowTail(ctx, out, paths, text.FollowOptions{Initial: opts, ByName: o.set['F'], Interval: poll})
+			}
+			if len(paths) > 1 {
+				return usageErr("tail: cannot follow stdin with other files")
+			}
+		}
 		first := true
 		return eachInput(ctx, command, paths, s.in, out, func(path string, r io.Reader) error {
 			if len(paths) > 1 {
@@ -377,7 +453,7 @@ func runTee(ctx context.Context, s stdio, args []string) error {
 	}
 	var sinks []sink
 	for _, name := range o.operands {
-		f, err := os.OpenFile(name, flag, 0o666)
+		f, err := os.OpenFile(runenv.Path(ctx, name), flag, 0o666)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tee: %w", err))
 			continue
@@ -423,112 +499,75 @@ func runTee(ctx context.Context, s stdio, args []string) error {
 	return errors.Join(errs...)
 }
 
-const sortHelp = `Usage: uniz sort [-fnru] [--] [files...]
-  -f  fold lower case to upper case when comparing
-  -n  compare leading numbers (as float64); non-numeric lines sort as 0
-  -r  reverse the order
-  -u  output only the first line of each run of equal keys
-Ties are broken by byte order (except with -u). Inputs are concatenated and
-held in memory. If any input cannot be read, nothing is written.
-Keys (-k), separators (-t), and output files (-o) are not supported.
-`
-
-func runSort(ctx context.Context, s stdio, args []string) error {
-	o, err := parseOptions("sort", args, "fnru", "")
-	if err != nil {
-		return err
-	}
-	var lines []string
-	err = eachInput(ctx, "sort", inputPaths(o.operands), s.in, &outputWriter{w: io.Discard}, func(_ string, r io.Reader) error {
-		got, err := text.ReadLines(ctx, r)
-		lines = append(lines, got...)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	opts := text.SortOptions{Reverse: o.set['r'], Numeric: o.set['n'], Unique: o.set['u'], IgnoreCase: o.set['f']}
-	return text.WriteLines(ctx, s.out, text.SortLines(lines, opts))
-}
-
-const uniqHelp = `Usage: uniz uniq [-cdiu] [--] [file]
-  -c  prefix lines with their repeat count
-  -d  print only repeated lines
-  -i  ignore case when comparing
-  -u  print only lines that are not repeated
-Only adjacent lines are compared; sort first to find all duplicates.
-An output-file operand and field/character skipping are not supported.
-`
-
-func runUniq(ctx context.Context, s stdio, args []string) error {
-	o, err := parseOptions("uniq", args, "cdiu", "")
-	if err != nil {
-		return err
-	}
-	if len(o.operands) > 1 {
-		return usageErr("uniq: output file operand is not supported")
-	}
-	opts := text.UniqOptions{Count: o.set['c'], Repeated: o.set['d'], Unique: o.set['u'], IgnoreCase: o.set['i']}
-	out := &outputWriter{w: s.out}
-	return eachInput(ctx, "uniq", inputPaths(o.operands), s.in, out, func(_ string, r io.Reader) error {
-		return text.Uniq(ctx, out, r, opts)
-	})
-}
-
-const seqHelp = `Usage: uniz seq [-s separator] [first [step]] last
-Print integers from first (default 1) to last by step (default 1).
-  -s SEP  separate numbers with SEP instead of a newline
-Negative numbers are operands, not options. Floating-point values,
--w, and -f are not supported.
+const seqHelp = `Usage: uniz seq [-w | -f FORMAT] [-s SEP] [first [step]] last
+Print a decimal sequence. First and step default to 1.
+  -s, --separator SEP  separate numbers with SEP (default newline)
+  -w, --equal-width    pad numbers with zeroes
+  -f, --format FORMAT  use one floating conversion (f, e, E, g or G)
 `
 
 func runSeq(ctx context.Context, s stdio, args []string) error {
-	sep := "\n"
+	opts := text.DecimalSeqOptions{Separator: "\n"}
 	var nums []string
 	literal := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		switch {
-		case literal || !strings.HasPrefix(a, "-") || len(a) > 1 && a[1] >= '0' && a[1] <= '9':
+		if literal || !strings.HasPrefix(a, "-") || len(a) > 1 && strings.ContainsRune(".0123456789", rune(a[1])) {
 			nums = append(nums, a)
-		case a == "--":
+			continue
+		}
+		if a == "--" {
 			literal = true
-		case a == "-s":
-			if i+1 >= len(args) {
-				return usageErr("seq: option -s requires a value")
-			}
-			i++
-			sep = args[i]
-		case strings.HasPrefix(a, "-s"):
-			sep = a[2:]
-		default:
+			continue
+		}
+		if a == "-w" || a == "--equal-width" {
+			opts.EqualWidth = true
+			continue
+		}
+		flag, v, _ := strings.Cut(a, "=")
+		attached := flag != a
+		if !strings.HasPrefix(a, "--") && len(a) >= 2 {
+			flag, v = a[:2], a[2:]
+			attached = v != ""
+		}
+		if flag != "-s" && flag != "--separator" && flag != "-f" && flag != "--format" {
 			return usageErr("seq: unknown option %q", a)
+		}
+		if !attached {
+			i++
+			if i == len(args) {
+				return usageErr("seq: missing value for %s", flag)
+			}
+			v = args[i]
+		}
+		if flag == "-s" || flag == "--separator" {
+			opts.Separator = v
+		} else if v == "" {
+			return usageErr("seq: empty format")
+		} else {
+			opts.Format = v
 		}
 	}
 	if len(nums) == 0 || len(nums) > 3 {
 		return usageErr("seq: expected 1 to 3 operands")
 	}
-	values := make([]int64, len(nums))
-	for i, n := range nums {
-		v, err := strconv.ParseInt(n, 10, 64)
-		if err != nil {
-			return usageErr("seq: invalid integer %q", n)
+	for _, s := range nums {
+		if s == "" {
+			return usageErr("seq: empty number")
 		}
-		values[i] = v
 	}
-	opts := text.SeqOptions{First: 1, Step: 1, Separator: sep}
-	switch len(values) {
-	case 1:
-		opts.Last = values[0]
-	case 2:
-		opts.First, opts.Last = values[0], values[1]
-	case 3:
-		opts.First, opts.Step, opts.Last = values[0], values[1], values[2]
+	opts.Last = nums[len(nums)-1]
+	if len(nums) >= 2 {
+		opts.First = nums[0]
 	}
-	if opts.Step == 0 {
-		return usageErr("seq: step must not be zero")
+	if len(nums) == 3 {
+		opts.Step = nums[1]
 	}
-	return text.Seq(ctx, s.out, opts)
+	err := text.DecimalSeq(ctx, s.out, opts)
+	if errors.Is(err, text.ErrSequence) || errors.Is(err, text.ErrZeroStep) {
+		return usageErr("seq: %v", err)
+	}
+	return err
 }
 
 const sleepHelp = `Usage: uniz sleep duration...
@@ -600,14 +639,14 @@ Exits with status 1 (without a message) if any named variable is unset.
 Reads the process environment.
 `
 
-func runPrintenv(_ context.Context, s stdio, args []string) error {
+func runPrintenv(ctx context.Context, s stdio, args []string) error {
 	o, err := parseOptions("printenv", args, "", "")
 	if err != nil {
 		return err
 	}
 	out := &outputWriter{w: s.out}
 	if len(o.operands) == 0 {
-		for _, kv := range os.Environ() {
+		for _, kv := range runenv.Environ(ctx) {
 			if _, err := fmt.Fprintln(out, kv); err != nil {
 				return err
 			}
@@ -616,7 +655,7 @@ func runPrintenv(_ context.Context, s stdio, args []string) error {
 	}
 	missing := false
 	for _, name := range o.operands {
-		v, ok := os.LookupEnv(name)
+		v, ok := runenv.Lookup(ctx, name)
 		if !ok || strings.Contains(name, "=") {
 			missing = true
 			continue
@@ -666,24 +705,14 @@ func runHostname(_ context.Context, s stdio, args []string) error {
 	return err
 }
 
-const touchHelp = `Usage: uniz touch [-c] [--] files...
-  -c  do not create missing files
-Set access and modification times to now, creating empty files as needed.
-Existing content is never changed. Explicit times (-d, -t, -r) are not supported.
+const touchHelp = `Usage: uniz touch [-acm] [-d DATE | -t STAMP | -r FILE] [--] files...
+  -c       skip missing files
+  -a, -m   set only access or modification time (both by default)
+  -d DATE  parse as for date -d, including @SECONDS
+  -t STAMP use local [[CC]YY]MMDDhhmm[.ss]
+  -r FILE  copy access and modification timestamps from FILE
+The default time is now. Existing content is never changed.
 `
-
-func runTouch(ctx context.Context, _ stdio, args []string) error {
-	o, err := parseOptions("touch", args, "c", "")
-	if err != nil {
-		return err
-	}
-	if len(o.operands) == 0 {
-		return usageErr("touch: missing file operand")
-	}
-	return forEach(ctx, "touch", o.operands, func(p string) error {
-		return fileops.Touch(ctx, p, fileops.TouchOptions{NoCreate: o.set['c']})
-	})
-}
 
 const rmHelp = `Usage: uniz rm [-dfrR] [--] paths...
   -d      remove empty directories
@@ -705,7 +734,7 @@ func runRm(ctx context.Context, _ stdio, args []string) error {
 		return usageErr("rm: missing operand")
 	}
 	opts := fileops.RemoveOptions{Recursive: o.set['r'] || o.set['R'], Force: o.set['f'], Directories: o.set['d']}
-	return forEach(ctx, "rm", o.operands, func(p string) error { return fileops.Remove(ctx, p, opts) })
+	return forEach(ctx, "rm", o.operands, func(p string) error { return fileops.Remove(ctx, runenv.Path(ctx, p), opts) })
 }
 
 const rmdirHelp = `Usage: uniz rmdir [-p] [--] directories...
@@ -722,13 +751,13 @@ func runRmdir(ctx context.Context, _ stdio, args []string) error {
 		return usageErr("rmdir: missing operand")
 	}
 	opts := fileops.RemoveDirectoryOptions{Parents: o.set['p']}
-	return forEach(ctx, "rmdir", o.operands, func(p string) error { return fileops.RemoveDirectory(ctx, p, opts) })
+	return forEach(ctx, "rmdir", o.operands, func(p string) error { return fileops.RemoveDirectory(ctx, runenv.Path(ctx, p), opts) })
 }
 
 // targets pairs each source with its destination. The final operand is the
 // destination; when it is an existing directory, sources go inside it under
 // their base names. Multiple sources require an existing directory.
-func targets(command string, operands []string, followDest bool) ([][2]string, error) {
+func targets(ctx context.Context, command string, operands []string, followDest bool) ([][2]string, error) {
 	if len(operands) < 2 {
 		return nil, usageErr("%s: missing destination operand", command)
 	}
@@ -737,6 +766,7 @@ func targets(command string, operands []string, followDest bool) ([][2]string, e
 	if !followDest {
 		stat = os.Lstat
 	}
+	dest = runenv.Path(ctx, dest)
 	info, err := stat(dest)
 	isDir := err == nil && info.IsDir()
 	if len(sources) > 1 && !isDir {
@@ -746,7 +776,7 @@ func targets(command string, operands []string, followDest bool) ([][2]string, e
 	for _, src := range sources {
 		to := dest
 		if isDir {
-			to = filepath.Join(dest, pathutil.BaseName(src, ""))
+			to = pathutil.Child(dest, pathutil.BaseName(src, ""))
 		}
 		pairs = append(pairs, [2]string{src, to})
 	}
@@ -766,9 +796,11 @@ func runPairs(ctx context.Context, command string, pairs [][2]string, fn func(sr
 	return errors.Join(errs...)
 }
 
-const cpHelp = `Usage: uniz cp [-pRr] [--] source... destination
+const cpHelp = `Usage: uniz cp [-npRru] [--] source... destination
   -r, -R  copy directories recursively; symlinks are copied as links
   -p      preserve permission bits and modification times
+  -n      skip existing files (takes precedence over -u)
+  -u      only overwrite regular files if the source is newer
 If destination is an existing directory, sources are copied into it.
 Copying a file onto itself or a directory into itself is refused.
 Existing files are overwritten without prompting. Only regular files,
@@ -776,16 +808,19 @@ directories, and symlinks are supported; ownership is not preserved.
 `
 
 func runCp(ctx context.Context, _ stdio, args []string) error {
-	o, err := parseOptions("cp", args, "pRr", "")
+	o, err := parseOptions("cp", args, "npRru", "")
 	if err != nil {
 		return err
 	}
-	pairs, err := targets("cp", o.operands, true)
+	pairs, err := targets(ctx, "cp", o.operands, true)
 	if err != nil {
 		return err
 	}
-	opts := fileops.CopyOptions{Recursive: o.set['r'] || o.set['R'], Preserve: o.set['p']}
-	return runPairs(ctx, "cp", pairs, func(src, dst string) error { return fileops.Copy(ctx, src, dst, opts) })
+	opts := fileops.CopyOptions{
+		Recursive: o.set['r'] || o.set['R'], Preserve: o.set['p'],
+		NoClobber: o.set['n'], Update: o.set['u'],
+	}
+	return runPairs(ctx, "cp", pairs, func(src, dst string) error { return fileops.Copy(ctx, runenv.Path(ctx, src), dst, opts) })
 }
 
 const mvHelp = `Usage: uniz mv [-f] [--] source... destination
@@ -800,11 +835,11 @@ func runMv(ctx context.Context, _ stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	pairs, err := targets("mv", o.operands, true)
+	pairs, err := targets(ctx, "mv", o.operands, true)
 	if err != nil {
 		return err
 	}
-	return runPairs(ctx, "mv", pairs, func(src, dst string) error { return fileops.Move(ctx, src, dst) })
+	return runPairs(ctx, "mv", pairs, func(src, dst string) error { return fileops.Move(ctx, runenv.Path(ctx, src), dst) })
 }
 
 const lnHelp = `Usage: uniz ln [-fns] [--] target... [link | directory]
@@ -824,12 +859,17 @@ func runLn(ctx context.Context, _ stdio, args []string) error {
 	if len(operands) == 1 {
 		operands = append(operands, ".")
 	}
-	pairs, err := targets("ln", operands, !o.set['n'])
+	pairs, err := targets(ctx, "ln", operands, !o.set['n'])
 	if err != nil {
 		return err
 	}
 	opts := fileops.LinkOptions{Symbolic: o.set['s'], Force: o.set['f']}
-	return runPairs(ctx, "ln", pairs, func(target, link string) error { return fileops.Link(ctx, target, link, opts) })
+	return runPairs(ctx, "ln", pairs, func(target, link string) error {
+		if !opts.Symbolic {
+			target = runenv.Path(ctx, target)
+		}
+		return fileops.Link(ctx, target, link, opts)
+	})
 }
 
 const realpathHelp = `Usage: uniz realpath [--] paths...
@@ -850,7 +890,7 @@ func runResolve(ctx context.Context, s stdio, command string, operands []string,
 		if out.err != nil {
 			return nil
 		}
-		resolved, err := resolve(p)
+		resolved, err := resolve(runenv.Path(ctx, p))
 		if err != nil {
 			return err
 		}

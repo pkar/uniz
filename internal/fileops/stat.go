@@ -12,6 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pkar/uniz/internal/pathutil"
+	"github.com/pkar/uniz/internal/runenv"
 )
 
 // StatInfo is file metadata. Fields after Target are filled only when
@@ -34,22 +37,42 @@ type StatInfo struct {
 
 // Stat returns metadata for path; follow selects stat over lstat.
 func Stat(path string, follow bool) (StatInfo, error) {
-	var info fs.FileInfo
-	var err error
+	return StatContext(context.Background(), path, follow)
+}
+func StatContext(ctx context.Context, path string, follow bool) (StatInfo, error) {
+	stat := runenv.Lstat
 	if follow {
-		info, err = os.Stat(path)
-	} else {
-		info, err = os.Lstat(path)
+		stat = runenv.Stat
 	}
+	info, err := stat(ctx, path)
 	if err != nil {
 		return StatInfo{}, err
 	}
-	si := StatInfo{Path: path, Info: info}
+	return MetadataContext(ctx, path, info), nil
+}
+
+// Metadata decorates a previously statted file without re-reading its status.
+func Metadata(path string, info fs.FileInfo) StatInfo {
+	return MetadataContext(context.Background(), path, info)
+}
+func MetadataContext(ctx context.Context, path string, info fs.FileInfo) StatInfo {
+	si := MetadataFromInfo(info)
+	si.Path = path
 	if info.Mode()&fs.ModeSymlink != 0 {
-		si.Target, _ = os.Readlink(path)
+		if f := runenv.Get(ctx).FS; f != nil {
+			si.Target, _ = fs.ReadLink(f, strings.TrimPrefix(path, "./"))
+		} else {
+			si.Target, _ = os.Readlink(runenv.Path(ctx, path))
+		}
 	}
+	return si
+}
+
+// MetadataFromInfo extracts platform fields without looking up a host path.
+func MetadataFromInfo(info fs.FileInfo) StatInfo {
+	si := StatInfo{Info: info}
 	fillSys(&si)
-	return si, nil
+	return si
 }
 
 // RawMode returns the Unix st_mode bits for m.
@@ -277,9 +300,13 @@ func statField(si StatInfo, c byte) (v string, numeric, ok bool) {
 
 // DuOptions controls DiskUsage.
 type DuOptions struct {
-	All      bool // Report files too, not only directories.
-	MaxDepth int  // Report entries at most this deep below an operand; negative means no limit.
-	Apparent bool // Count byte sizes instead of allocated blocks.
+	All           bool     // Report files too, not only directories.
+	MaxDepth      int      // Report entries at most this deep below an operand; negative means no limit.
+	Apparent      bool     // Count byte sizes instead of allocated blocks.
+	Dereference   bool     // Follow symbolic links and diagnose cycles.
+	CountLinks    bool     // Count each hard link independently.
+	OneFileSystem bool     // Skip descendants with a different device ID.
+	Exclude       []string // Shell globs matching a basename or a path under root.
 }
 
 // DuEntry is one DiskUsage report: Bytes is the total under Path.
@@ -288,18 +315,48 @@ type DuEntry struct {
 	Bytes int64
 }
 
-// DiskUsage walks root without following symlinks and calls report for
-// every directory (and, with All, every file) in post-order, children first.
-// Hard-linked files are counted once per call. Unreadable entries are
-// reported in the joined error while the walk continues; the total is
-// returned either way.
+// DiskUsage walks root and calls report for every directory (and, with All,
+// every file), children first. By default symbolic links are not followed and
+// hard links count once per call. The walk continues after unreadable entries,
+// returning the partial total and any errors.
 func DiskUsage(ctx context.Context, root string, opts DuOptions, report func(DuEntry) error) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	for _, pattern := range opts.Exclude {
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			return 0, err
+		}
+	}
+	excluded := func(name string) bool {
+		for _, pattern := range opts.Exclude {
+			if ok, _ := filepath.Match(pattern, filepath.Base(name)); ok {
+				return true
+			}
+			if ok, _ := filepath.Match(pattern, name); ok {
+				return true
+			}
+			if rel, err := filepath.Rel(root, name); err == nil && rel != "." {
+				if ok, _ := filepath.Match(pattern, rel); ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if excluded(root) {
+		return 0, nil
+	}
+	stat := runenv.Lstat
+	if opts.Dereference {
+		stat = runenv.Stat
+	}
 	seen := map[[2]uint64]bool{}
+	var ancestors []fs.FileInfo
+	var dev uint64
 	var errs []error
-	size := func(path string, info fs.FileInfo) int64 {
-		si := StatInfo{Path: path, Info: info}
-		fillSys(&si)
-		if si.HasSys && si.Nlink > 1 && !info.IsDir() {
+	size := func(si StatInfo) int64 {
+		if !opts.CountLinks && si.HasSys && (si.Nlink > 1 || opts.Dereference) && !si.Info.IsDir() {
 			key := [2]uint64{si.Dev, si.Ino}
 			if seen[key] {
 				return 0
@@ -309,23 +366,50 @@ func DiskUsage(ctx context.Context, root string, opts DuOptions, report func(DuE
 		if si.HasSys && !opts.Apparent {
 			return si.Blocks * 512
 		}
-		return info.Size()
+		return si.Info.Size()
 	}
 	var walk func(path string, info fs.FileInfo, depth int) (int64, error)
 	walk = func(path string, info fs.FileInfo, depth int) (int64, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		total := size(path, info)
+		si := MetadataFromInfo(info)
+		if opts.OneFileSystem {
+			if !si.HasSys {
+				return 0, fmt.Errorf("device ID: %w", errors.ErrUnsupported)
+			}
+			if depth == 0 {
+				dev = si.Dev
+			} else if si.Dev != dev {
+				return 0, nil
+			}
+		}
+		total := size(si)
 		show := opts.MaxDepth < 0 || depth <= opts.MaxDepth
 		if info.IsDir() {
-			entries, err := os.ReadDir(path)
+			if opts.Dereference {
+				for _, a := range ancestors {
+					if os.SameFile(a, info) {
+						errs = append(errs, fmt.Errorf("%s: directory cycle", path))
+						return 0, nil
+					}
+				}
+				ancestors = append(ancestors, info)
+				defer func() { ancestors = ancestors[:len(ancestors)-1] }()
+			}
+			entries, err := runenv.ReadDir(ctx, path)
 			if err != nil {
 				errs = append(errs, err)
 			}
 			for _, e := range entries {
-				child := filepath.Join(path, e.Name())
-				ci, err := os.Lstat(child)
+				child := pathutil.Child(path, e.Name())
+				if path == "." {
+					child = e.Name()
+				}
+				if excluded(child) {
+					continue
+				}
+				ci, err := stat(ctx, child)
 				if err != nil {
 					errs = append(errs, err)
 					continue
@@ -346,7 +430,7 @@ func DiskUsage(ctx context.Context, root string, opts DuOptions, report func(DuE
 		}
 		return total, nil
 	}
-	info, err := os.Lstat(root)
+	info, err := stat(ctx, root)
 	if err != nil {
 		return 0, err
 	}

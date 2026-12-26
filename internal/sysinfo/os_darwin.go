@@ -25,7 +25,8 @@ func fromStatfs(st *syscall.Statfs_t) FSUsage {
 		Filesystem: cstring(st.Mntfromname[:]),
 		MountPoint: cstring(st.Mntonname[:]),
 		Type:       cstring(st.Fstypename[:]),
-		Total:      st.Blocks * bs, Free: st.Bfree * bs, Avail: st.Bavail * bs,
+		Inodes:     st.Files, FreeInodes: st.Ffree,
+		Total: st.Blocks * bs, Free: st.Bfree * bs, Avail: st.Bavail * bs,
 	}
 }
 

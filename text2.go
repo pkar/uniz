@@ -42,7 +42,8 @@ func Fmt(ctx context.Context, dst io.Writer, src io.Reader, opts FmtOptions) err
 // CommOptions controls Comm.
 type CommOptions = text.CommOptions
 
-// Comm writes the three-column comparison of two sorted inputs.
+// Comm writes a three-column comparison of sorted records, using newline
+// or NUL when ZeroTerminated is set.
 func Comm(ctx context.Context, dst io.Writer, a, b io.Reader, opts CommOptions) error {
 	return text.Comm(ctx, dst, a, b, opts)
 }
@@ -64,7 +65,7 @@ func Join(ctx context.Context, dst io.Writer, a, b io.Reader, opts JoinOptions) 
 // ShuffleOptions controls Shuffle; set Rand for reproducible output.
 type ShuffleOptions = text.ShuffleOptions
 
-// Shuffle writes items in random order, one per line.
+// Shuffle writes items in random order with a newline or NUL terminator.
 func Shuffle(ctx context.Context, dst io.Writer, items []string, opts ShuffleOptions) error {
 	return text.Shuffle(ctx, dst, items, opts)
 }

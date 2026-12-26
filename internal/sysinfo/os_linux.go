@@ -60,6 +60,7 @@ func usage(m mountEntry) (FSUsage, error) {
 		bs = uint64(st.Bsize)
 	}
 	return FSUsage{Filesystem: m.source, MountPoint: m.target, Type: m.fstype,
+		Inodes: uint64(st.Files), FreeInodes: uint64(st.Ffree),
 		Total: uint64(st.Blocks) * bs, Free: uint64(st.Bfree) * bs, Avail: uint64(st.Bavail) * bs}, nil
 }
 
