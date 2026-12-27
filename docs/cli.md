@@ -199,7 +199,9 @@ uniz install -m 0755 -D bin/tool ~/.local/bin/tool
 uniz shred -u -z secret.txt; uniz sync; uniz mkfifo -m 600 pipe
 uniz expr 3 '*' 7; uniz expr "$file" : '\(.*\)\.go'
 uniz tty; uniz logname; uniz pathchk -p some/name
-uniz nice -n 10 make; uniz nohup long-job &; uniz kill -TERM 1234; uniz kill -l
+uniz nice -n 10 make
+uniz nohup long-job &
+uniz kill -l
 uniz time -p go build ./...
 ```
 
@@ -211,4 +213,5 @@ uniz time -p go build ./...
 - `expr` exits 0 for a non-null result, 1 for empty or `0`, and 2 on errors. Arithmetic is 64-bit and fails on overflow.
 - `tty` works only when uniz runs with a real stdin file. Through the library, it reports "not a tty" unless `Config.Stdin` is an `*os.File` terminal. `logname` reads `$LOGNAME`.
 - `nice` changes the child's niceness just after it starts. If lowering niceness isn't permitted, the program runs at the current niceness without a warning. `nohup` starts the program in a new session rather than ignoring SIGHUP, and redirects terminal output to `nohup.out`. `time` writes POSIX `real`/`user`/`sys` lines to `Config.Stderr`.
-- `kill` on Windows supports only `KILL`/`TERM` (both terminate outright) and signal `0`.
+- To stop a process, verify its PID and use `uniz kill -TERM "$pid"`.
+  `kill` on Windows supports only `KILL`/`TERM` (both terminate outright) and signal `0`.
